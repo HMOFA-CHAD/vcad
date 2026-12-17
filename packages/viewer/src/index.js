@@ -19,9 +19,6 @@ const SETTLE_DELAY_MS = 140;
 // Full-resolution passes traced before the first one is shown: the draft
 // stays on screen rather than flashing to a 1-sample image.
 const SETTLE_HIDDEN_PASSES = 12;
-// After those, the settle fades in over the last moving frame across this
-// many passes, rather than cutting to a still-grainy average.
-const SETTLE_FADE_PASSES = 28;
 // While the pointer is held still, the draft keeps accumulating up to this.
 const DRAFT_SAMPLES = 12;
 const DRAFT_BURST = 4; // samples in a draft frame when no pointer is down
@@ -1092,7 +1089,6 @@ class Viewer {
       for (let i = 0; i < n; i++) {
         ++this.frame;
         const show = i === n - 1 && this.frame > SETTLE_HIDDEN_PASSES;
-        if (show) this.renderer.setFade(1 - (this.frame - SETTLE_HIDDEN_PASSES) / SETTLE_FADE_PASSES);
         last = this.renderer.render(this.frame, show);
       }
       await last;

@@ -91,9 +91,7 @@ Behaviour worth knowing:
   an M-series Mac against the settle's 480×400), hidden until it has 64
   samples, then shown as it goes on to 256 (about 30 s there). Any change
   drops straight back to drafting; `stats.refineSize` reports the size.
-- **Settling stays calm.** When the motion stops, the sharp picture fades
-  in over the last moving frame instead of cutting to it, and a settling
-  average drops sparkle as it lands: a sample brighter than 16 times its
+- **Settling drops sparkle.** A settling average drops sparkle as it lands: a sample brighter than 16 times its
   pixel's running mean is scaled down to that (kosm's outlier cap; on the
   stills this removes 70-90 % of the specks for mean ΔE under 0.1).
 - **HDR** (`hdr`, above): the picture is the SDR one, in linear values,

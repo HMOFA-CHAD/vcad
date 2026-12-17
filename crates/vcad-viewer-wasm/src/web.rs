@@ -108,15 +108,6 @@ struct Target {
     /// blend reads the traced frame and `history[k]`, writes `history[1 -
     /// k]`, and the blit shows `history[1 - k]`.
     history: [wgpu::TextureView; 2],
-    history_tex: [wgpu::Texture; 2],
-}
-
-/// The last motion frame, kept when motion stops so the settle can fade in
-/// over it rather than cut to its first noisy passes.
-struct Fade {
-    view: wgpu::TextureView,
-    /// How much of it is shown, 1 → 0 as the settle builds (`setFade`).
-    weight: f32,
 }
 
 /// Motion blending: a running blend of the frames shown while things move.
@@ -325,10 +316,6 @@ pub struct Renderer {
     blit_bg: wgpu::Buffer,
     /// The page colour, as last written.
     page: [f32; 4],
-    /// See [`Fade`].
-    fade: Option<Fade>,
-    /// A 1×1 texture bound where there is no fade.
-    no_fade: wgpu::TextureView,
     /// The display's headroom over SDR white, for an HDR canvas.
     headroom: f32,
     /// The studio look, when it is on (see [`crate::studio`]).
@@ -340,15 +327,11 @@ pub struct Renderer {
 const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
-// The last motion frame (laid over the page), faded out over the settle by
-// `hdr.w`; a 1x1 stand-in when there is none.
-@group(0) @binding(3) var fade: texture_2d<f32>;
 // `bg`: the page colour in .rgb; .w = 1 lays the frame's straight colour
 // over it by its coverage (the studio look), 0 shows the frame as it is.
 // `hdr`: .x the display's headroom over SDR white (1 = an SDR canvas), .y 1
 // for an extended-range (rgba16float) canvas, .z 1 when the
-// source is the motion blend, already laid over the page, .w how much of
-// `fade` to show over it.
+// source is the motion blend, already laid over the page.
 struct B { bg: vec4<f32>, hdr: vec4<f32> }
 @group(0) @binding(2) var<uniform> b: B;
 fn decode(c: vec3<f32>) -> vec3<f32> {
@@ -367,12 +350,7 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
     return o;
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
-    var c = resolve(textureSampleLevel(src, smp, v.uv, 0.0), b.hdr.z > 0.5);
-    if b.hdr.w > 0.0 {
-        let f = resolve(textureSampleLevel(fade, smp, v.uv, 0.0), true);
-        c = mix(c, f, b.hdr.w);
-    }
-    return vec4<f32>(c, 1.0);
+    return vec4<f32>(resolve(textureSampleLevel(src, smp, v.uv, 0.0), b.hdr.z > 0.5), 1.0);
 }
 // One source texel to what the canvas shows. `composited`: it is already
 // over the page (the motion blend), with coverage in .a.
@@ -468,16 +446,6 @@ impl Renderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -512,22 +480,6 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let no_fade = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("viewer no fade"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
 
         let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -632,8 +584,6 @@ impl Renderer {
             taa_params,
             blit_bg,
             page: [0.0; 4],
-            fade: None,
-            no_fade,
             headroom: 1.0,
             studio: None,
             studio_azimuth: f32::NAN,
@@ -674,55 +624,10 @@ impl Renderer {
     #[wasm_bindgen(js_name = setMotion)]
     pub fn set_motion(&mut self, on: bool) {
         self.motion = on;
-        if on {
-            self.fade = None;
-            return;
-        }
-        // Keep the last frame shown, to fade the settle in over.
-        if let (Some(k), Some(t), Ok(ctx)) = (self.taa_latest, &self.target, GpuContext::require())
-        {
-            let (w, h) = t.size;
-            let size = wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            };
-            let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("viewer fade"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            encoder.copy_texture_to_texture(
-                t.history_tex[k].as_image_copy(),
-                tex.as_image_copy(),
-                size,
-            );
-            ctx.queue.submit(Some(encoder.finish()));
-            self.fade = Some(Fade {
-                view: tex.create_view(&Default::default()),
-                weight: 1.0,
-            });
-        }
-        self.taa_latest = None;
-        self.prev_poses.clear();
-        self.prev_camera = None;
-    }
-
-    /// How much of the last motion frame to lay over the settling picture
-    /// (1 = only it, 0 = gone, which also frees it). Only meaningful after
-    /// motion stopped; otherwise there is nothing to fade from.
-    #[wasm_bindgen(js_name = setFade)]
-    pub fn set_fade(&mut self, weight: f32) {
-        if weight <= 0.0 || !weight.is_finite() {
-            self.fade = None;
-        } else if let Some(f) = &mut self.fade {
-            f.weight = weight.min(1.0);
+        if !on {
+            self.taa_latest = None;
+            self.prev_poses.clear();
+            self.prev_camera = None;
         }
     }
 
@@ -1001,7 +906,7 @@ impl Renderer {
             self.headroom,
             extended as u32 as f32,
             composited as u32 as f32,
-            self.fade.as_ref().map_or(0.0, |f| f.weight),
+            0.0,
         ];
         ctx.queue
             .write_buffer(&self.blit_bg, 0, bytemuck::cast_slice(&u));
@@ -1254,7 +1159,6 @@ impl Renderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                let fade = self.fade.as_ref().map_or(&self.no_fade, |f| &f.view);
                 let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("viewer blit"),
                     layout: &self.blit_layout,
@@ -1270,10 +1174,6 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 2,
                             resource: self.blit_bg.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(fade),
                         },
                     ],
                 });
@@ -1332,8 +1232,7 @@ impl Renderer {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba16Float,
                     usage: wgpu::TextureUsages::STORAGE_BINDING
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC,
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
             })
@@ -1344,12 +1243,10 @@ impl Renderer {
             .collect();
         let [h0, h1]: [wgpu::TextureView; 2] = history.try_into().expect("two");
         self.taa_latest = None;
-        let history_tex: [wgpu::Texture; 2] = history_tex.try_into().expect("two");
         self.target = Some(Target {
             view,
             size: (width, height),
             history: [h0, h1],
-            history_tex,
         });
     }
 }
