@@ -30,15 +30,18 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | | |
 |---|---|
 | `supported(): Promise<boolean>` | True only if WebGPU is there *and* an adapter and a device come up *and* the tracer's pipeline builds on it. The first call on a machine compiles the shader; call it early. |
-| `createViewer(canvas, { scene, colorway?, tool?, orbit? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. Rejects if WebGPU, the device or the scene fails. |
+| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). Rejects if WebGPU, the device or the scene fails. |
 | `viewer.setColorway(id)` | One of the scene's `colorways`. |
 | `viewer.setTool(id \| null)` | One of the scene's `tools`, or `null` for the bare flange. The tool's chunk is fetched the first time it is asked for; the arm is not refetched. |
 | `viewer.loadScene(url): Promise<boolean>` | Swap the scene, keep the camera (and the colourway and tool, where the new scene has them). Never rejects: `false` plus a non-fatal `error` event if the scene could not be loaded, and the old one stays up. |
 | `viewer.setView(azimuthDeg, elevationDeg)` | Elevation is clamped to the scene's range. |
 | `viewer.setJoint(name, degrees)` | Clamped to the joint's range in the manifest. `name` is the joint's full name (`J2_sho_pitch`) or its prefix (`J2`). |
+| `viewer.play(name = 'showcase'): boolean` | Start a motion loop: the arm eases between poses (offsets from the baked pose, pulled back until the tool stays in frame) and holds each for about 3 s, long enough to settle sharp. `false` under `prefers-reduced-motion`. Pauses while the tool is held, for 3 s after it is let go, while the tab is hidden and while the canvas is offscreen. |
+| `viewer.stop()` | Stop the loop where it is. `setJoint` stops it too: a pose the page sets wins. |
+| `viewer.toolScreen(): [x, y] \| null` | The grab point in CSS px within the canvas, for placing a "drag me" hint. |
 | `viewer.resize()` | Re-read the canvas's CSS size. A `ResizeObserver` already calls it; this is for the cases one misses. |
 | `viewer.destroy()` | Stop, drop listeners and GPU resources. |
-| `viewer.on('ready' \| 'settled' \| 'error', fn)` | `ready`: the first frame of the current scene is on the canvas (again after each `loadScene`; a listener added late still hears it). `settled`: the picture is done. Returns a function that removes the listener. |
+| `viewer.on('ready' \| 'settled' \| 'error' \| 'interact' \| 'grab' \| 'release', fn)` | `ready`: the first frame of the current scene is on the canvas (again after each `loadScene`; a listener added late still hears it). `settled`: the picture is done. `interact`: the first press on the canvas (once). `grab` / `release`: the tool was picked up / let go. Returns a function that removes the listener. |
 
 Behaviour worth knowing:
 
@@ -49,8 +52,21 @@ Behaviour worth knowing:
   most, capped at 0.7 MP and stretched onto the canvas), emits `settled`, and schedules nothing more until
   the next change. A change made from outside (a tool, a colour) puts four
   samples into the first frame it shows; a stream of them (a joint on a
-  slider) is treated like a drag. Nothing ever moves on its own, so `prefers-reduced-motion`
-  needs no special case.
+  slider) is treated like a drag. Nothing moves on its own unless `play()` is
+  called, and `play()` refuses under `prefers-reduced-motion`.
+- **Moving pictures are blended.** While things keep moving (a drag, a grab,
+  the motion loop) each 1-sample pass is traced as a second frame with a fresh
+  seed, so the tracer's own edge-aware filter runs on it, and what is shown is
+  a running blend of those passes with the history clamped to each pixel's
+  neighbourhood (a TAA without motion vectors: soft in motion, never smeared
+  far). The draft size is held while moving, since a new size drops the
+  history. Once still, the normal settle takes over.
+- **Grabbing** solves damped least squares over every actuated joint but the
+  tool roll, toward the point under the finger in the plane facing the camera,
+  keeping the tool's axis where it was when grabbed and drawing each joint
+  softly toward the baked pose so the arm stays natural. It is clamped to the
+  joint ranges and kept above the desk. A touch that starts on the tool does
+  not scroll the page; one that starts elsewhere still does.
 - **After `createViewer` resolves nothing throws.** `setTool`, `loadScene`,
   and the rest report problems as `error` events. The event's payload is an
   `Error` with a boolean `fatal`: `true` means the device is gone and the
@@ -145,6 +161,9 @@ node packages/viewer/scripts/build.mjs
 uv run ... python packages/viewer/bake/bake_lymb.py packages/viewer/scenes/lymb
 node packages/viewer/scripts/serve.mjs       # http://localhost:4178/demo/
 ```
+
+Demo flags: `?play` runs the motion loop, `?nograb` turns grabbing off,
+`?sweep` swings three joints forever (to judge a moving picture).
 
 `scenes/` is not checked in. WebGPU needs a secure context: `localhost` is
 one, a LAN address is not, so a phone needs HTTPS in front of the server.

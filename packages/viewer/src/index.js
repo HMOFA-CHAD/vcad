@@ -120,13 +120,201 @@ async function fetchScene(url) {
   return { base, manifest };
 }
 
+// ---------------------------------------------------------------- kinematics
+//
+// The rig on the CPU side too: the wasm poses the instances, this answers
+// "where is the tool" and "which angles put it there". Rigid motions are
+// { r: row-major 3x3 as 9 numbers, t: [x, y, z] }, millimetres.
+
+const IDENT = { r: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] };
+
+function aboutAxis(axis, origin, angle) {
+  const len = Math.hypot(axis[0], axis[1], axis[2]);
+  if (!len || !angle) return IDENT;
+  const [x, y, z] = axis.map((v) => v / len);
+  const s = Math.sin(angle);
+  const c = Math.cos(angle);
+  const k = 1 - c;
+  const r = [c + x * x * k, x * y * k - z * s, x * z * k + y * s, y * x * k + z * s, c + y * y * k, y * z * k - x * s, z * x * k - y * s, z * y * k + x * s, c + z * z * k];
+  const ro = mulVec(r, origin);
+  return { r, t: [origin[0] - ro[0], origin[1] - ro[1], origin[2] - ro[2]] };
+}
+
+function mulVec(r, v) {
+  return [r[0] * v[0] + r[1] * v[1] + r[2] * v[2], r[3] * v[0] + r[4] * v[1] + r[5] * v[2], r[6] * v[0] + r[7] * v[1] + r[8] * v[2]];
+}
+
+// a after b: p -> a(b(p))
+function after(a, b) {
+  const r = new Array(9);
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) r[i * 3 + j] = a.r[i * 3] * b.r[j] + a.r[i * 3 + 1] * b.r[3 + j] + a.r[i * 3 + 2] * b.r[6 + j];
+  const t = mulVec(a.r, b.t);
+  return { r, t: [t[0] + a.t[0], t[1] + a.t[1], t[2] + a.t[2]] };
+}
+
+const apply = (m, p) => {
+  const v = mulVec(m.r, p);
+  return [v[0] + m.t[0], v[1] + m.t[1], v[2] + m.t[2]];
+};
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const scale = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => scale(a, 1 / (Math.hypot(a[0], a[1], a[2]) || 1));
+
+// Solve the small symmetric positive system A x = b (Gaussian elimination, A is n x n row-major).
+function solve(A, b, n) {
+  const M = A.slice();
+  const x = b.slice();
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r * n + c]) > Math.abs(M[p * n + c])) p = r;
+    if (p !== c) {
+      for (let k = 0; k < n; k++) [M[c * n + k], M[p * n + k]] = [M[p * n + k], M[c * n + k]];
+      [x[c], x[p]] = [x[p], x[c]];
+    }
+    const d = M[c * n + c] || 1e-12;
+    for (let r = c + 1; r < n; r++) {
+      const f = M[r * n + c] / d;
+      if (!f) continue;
+      for (let k = c; k < n; k++) M[r * n + k] -= f * M[c * n + k];
+      x[r] -= f * x[c];
+    }
+  }
+  for (let c = n - 1; c >= 0; c--) {
+    let v = x[c];
+    for (let k = c + 1; k < n; k++) v -= M[c * n + k] * x[k];
+    x[c] = v / (M[c * n + c] || 1e-12);
+  }
+  return x;
+}
+
+class Kinematics {
+  constructor(manifest) {
+    this.links = manifest.links.map((l) => ({
+      parent: l.parent ?? -1,
+      axis: l.axis ?? [0, 0, 0],
+      origin: l.origin,
+      lo: (l.range?.[0] ?? 0) * DEG,
+      hi: (l.range?.[1] ?? 0) * DEG,
+    }));
+    this.q = new Array(this.links.length).fill(0);
+    this.mount = manifest.mount; // { link, origin, rotation }
+    this.reach = 40; // mm from the mount face out along the tool to the point that is grabbed
+    // Joints the hand moves: every actuated one but the last (the tool's own roll).
+    const joints = manifest.joints.map((j) => j.link);
+    this.ikJoints = joints.filter((k) => k !== this.mount?.link);
+    // The home pose: where the scene was baked.
+    this.home = Object.fromEntries(manifest.joints.map((j) => [j.link, (j.value ?? 0) * DEG]));
+  }
+
+  clamp(k, v) {
+    const l = this.links[k];
+    return l.lo === l.hi ? v : Math.min(l.hi, Math.max(l.lo, v));
+  }
+
+  fk(q = this.q) {
+    const out = [];
+    this.links.forEach((l, i) => {
+      const local = aboutAxis(l.axis, l.origin, q[i]);
+      out.push(l.parent < 0 ? local : after(out[l.parent], local));
+    });
+    return out;
+  }
+
+  // The grab point and the tool's axis (unit, pointing out of the flange), world frame.
+  tool(q = this.q) {
+    if (!this.mount) return null;
+    const m = this.fk(q)[this.mount.link];
+    // The tool hangs along the mount's -Z: (0, 0, -1) through the mount rotation, i.e. its third column negated.
+    const R = this.mount.rotation;
+    const local = [-R[0][2], -R[1][2], -R[2][2]];
+    const o = this.mount.origin;
+    const tipRest = add(o, scale(local, this.reach));
+    const p = apply(m, tipRest);
+    const a = norm(sub(apply(m, add(o, local)), apply(m, o)));
+    return { p, a };
+  }
+
+  // Damped least squares toward `target` (mm), the tool's axis drawn toward `axis` and every joint
+  // drawn softly toward the home pose, so a drag gives a natural arm rather than any arm that reaches.
+  // A few iterations from the current angles; returns the new angles (clamped), not applied.
+  ik(target, { iterations = 8, lambda = 30, axisWeight = 120, postureWeight = 25, axis = [0, 0, -1] } = {}) {
+    const q = this.q.slice();
+    const J = this.ikJoints;
+    const n = J.length;
+    const m = 6 + n;
+    const err = (qq) => {
+      const t = this.tool(qq);
+      const e = sub(target, t.p);
+      const ea = scale(sub(axis, t.a), axisWeight);
+      return [...e, ...ea, ...J.map((k) => postureWeight * (this.home[k] - qq[k]))];
+    };
+    for (let it = 0; it < iterations; it++) {
+      const e0 = err(q);
+      if (Math.hypot(e0[0], e0[1], e0[2]) < 0.5) break;
+      // Numerical Jacobian of the error: column k = d(err)/dq_k (negated: err = target - f).
+      const h = 1e-4;
+      const cols = J.map((k) => {
+        const qq = q.slice();
+        qq[k] += h;
+        const e1 = err(qq);
+        return e1.map((v, i) => -(v - e0[i]) / h);
+      });
+      // dq = (J^T J + l^2 I)^-1 J^T e, with J m x n.
+      const A = new Array(n * n).fill(0);
+      const b = new Array(n).fill(0);
+      for (let a = 0; a < n; a++) {
+        for (let c = 0; c < n; c++) {
+          let v = 0;
+          for (let i = 0; i < m; i++) v += cols[a][i] * cols[c][i];
+          A[a * n + c] = v + (a === c ? lambda * lambda : 0);
+        }
+        for (let i = 0; i < m; i++) b[a] += cols[a][i] * e0[i];
+      }
+      const dq = solve(A, b, n);
+      J.forEach((k, c) => {
+        let d = dq[c];
+        d = Math.max(-0.12, Math.min(0.12, d));
+        q[k] = this.clamp(k, q[k] + d);
+      });
+    }
+    return q;
+  }
+}
+
+// ---------------------------------------------------------------- motions
+//
+// A motion is a loop of poses, joint name -> degrees as offsets from the
+// baked pose; the arm eases from one to the next at an unhurried pace and
+// holds each long enough for the picture to settle sharp.
+
+const MOTIONS = {
+  // The default stage loop: look around the desk, reach, come home.
+  showcase: [
+    {},
+    { J1: 30, J2: -8, J4: -12, J6: 18 },
+    { J1: 50, J2: 12, J4: -30, J6: 10 },
+    { J1: -20, J2: -10, J4: 8, J6: -10 },
+    { J1: -45, J2: 15, J4: -25, J6: 20 },
+  ],
+};
+const MOVE_DEG_PER_S = 38; // the fastest joint's speed through a move
+const MIN_MOVE_MS = 1400;
+const HOLD_MS = 3200; // long enough to settle sharp
+const RESUME_MS = 3000; // after a hand lets go, before the loop picks up again
+const GRAB_RADIUS_PX = 56; // how close to the tool a press grabs it (CSS px)
+
+const ease = (t) => 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, t)));
+
 // ---------------------------------------------------------------- viewer
 
 class Viewer {
   constructor(canvas, opts) {
     this.canvas = canvas;
     this.orbit = opts.orbit !== false;
-    this.listeners = { ready: new Set(), settled: new Set(), error: new Set() };
+    this.listeners = { ready: new Set(), settled: new Set(), error: new Set(), interact: new Set(), grab: new Set(), release: new Set() };
     this.isReady = false; // a frame of the current scene is on the canvas
     this.dead = false;
     this.renderer = null;
@@ -145,6 +333,7 @@ class Viewer {
     this.lastChange = 0;
     this.running = false;
     this.pointer = null;
+    this.motion = false; // frames shown are being blended
     this.timer = 0;
     this.msPerPixel = 0; // smoothed cost of one draft pass, per pixel
     this.passes = 0;
@@ -153,6 +342,13 @@ class Viewer {
     this.settleStart = 0;
     this.stats = { draftMs: 0, draftSize: [0, 0], settleMs: 0, settleSize: [0, 0], samples: 0 };
 
+    // Stage behaviour: a motion loop the arm plays on its own, and a hand that can grab the tool.
+    this.grabbable = !!opts.grab;
+    this.kin = null; // Kinematics for the current scene
+    this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
+    this.hand = null; // { id, plane point, offset } while the tool is held
+    this.cam = null; // { eye, f, r, u, tan, aspect } as last applied
+    this.interacted = false;
     this._saved = { touchAction: canvas.style.touchAction, cursor: canvas.style.cursor };
     this._onDown = (e) => this._pointerDown(e);
     this._onMove = (e) => this._pointerMove(e);
@@ -165,6 +361,18 @@ class Viewer {
       canvas.addEventListener('pointermove', this._onMove);
       canvas.addEventListener('pointerup', this._onUp);
       canvas.addEventListener('pointercancel', this._onUp);
+    }
+    // A touch that starts on the tool must not scroll the page: only a non-passive touchstart can stop that.
+    this._onTouch = (e) => {
+      const t = e.touches[0];
+      if (t && e.touches.length === 1 && this._hitsTool(t.clientX, t.clientY)) e.preventDefault();
+    };
+    if (this.grabbable) canvas.addEventListener('touchstart', this._onTouch, { passive: false });
+    // The motion loop only runs while the canvas can be seen.
+    this.onscreen = true;
+    if (typeof IntersectionObserver !== 'undefined') {
+      this._io = new IntersectionObserver((es) => (this.onscreen = es[es.length - 1].isIntersecting));
+      this._io.observe(canvas);
     }
     this._observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => this.resize());
     this._observer?.observe(canvas);
@@ -205,6 +413,9 @@ class Viewer {
     c.removeEventListener('pointermove', this._onMove);
     c.removeEventListener('pointerup', this._onUp);
     c.removeEventListener('pointercancel', this._onUp);
+    c.removeEventListener('touchstart', this._onTouch);
+    this._io?.disconnect();
+    cancelAnimationFrame(this._playRaf);
     c.style.touchAction = this._saved.touchAction;
     c.style.cursor = this._saved.cursor;
     this._observer?.disconnect();
@@ -288,7 +499,9 @@ class Viewer {
     this._showTool();
     if (!(this.colorway in manifest.colorways)) this.colorway = manifest.defaultColorway ?? ways[0];
     this.renderer.setMaterialBase(ways.indexOf(this.colorway) * perWay);
-    for (const j of manifest.joints) this.renderer.setAngle(j.link, (j.value ?? 0) * DEG);
+    this.kin = new Kinematics(manifest);
+    for (const j of manifest.joints) this.kin.q[j.link] = this.renderer.setAngle(j.link, (j.value ?? 0) * DEG);
+    this._reach();
     // The camera's direction is the viewer's, kept across scenes; where it
     // looks and from how far is the scene's.
     const cam = manifest.camera;
@@ -357,7 +570,31 @@ class Viewer {
     }
     this.tool = id;
     this._showTool();
+    this._reach();
     this._invalidate();
+  }
+
+  // How far out along the tool the grab point sits: most of the way to the shown tool's tip.
+  _reach() {
+    const k = this.kin;
+    if (!k?.mount) return;
+    const inst = this.scene.manifest.instances.find((n) => n.tool !== undefined && n.tool === (this.tool ?? null));
+    if (!inst) return void (k.reach = 40);
+    // Bounds are in the rest frame; the tool runs out along the mount's -Z (rest +x for these arms).
+    const R = k.mount.rotation;
+    const dir = [-R[0][2], -R[1][2], -R[2][2]];
+    const o = k.mount.origin;
+    const far = Math.max(...[0, 1].flatMap((i) => [0, 1].flatMap((j) => [0, 1].map((l) => {
+      const p = [inst.bounds[i][0], inst.bounds[j][1], inst.bounds[l][2]];
+      return dot(sub(p, o), dir);
+    }))));
+    k.reach = Math.max(30, far * 0.8);
+  }
+
+  _setAngles(q) {
+    q.forEach((v, k) => {
+      if (v !== this.kin.q[k]) this.kin.q[k] = this.renderer.setAngle(k, v);
+    });
   }
 
   async loadScene(url) {
@@ -385,9 +622,94 @@ class Viewer {
       console.warn(`[vcad-viewer] this scene has no joint "${name}"`);
       return undefined;
     }
-    const set = this.renderer.setAngle(joint.link, degrees * DEG) / DEG;
+    // A pose the page sets wins over the motion loop: it stops (play() starts it again).
+    this.stop();
+    const rad = this.renderer.setAngle(joint.link, degrees * DEG);
+    this.kin.q[joint.link] = rad;
     this._invalidate();
-    return set;
+    return rad / DEG;
+  }
+
+  // ---- motion
+
+  play(name = 'showcase') {
+    if (this.dead || !this.scene) return false;
+    const poses = MOTIONS[name];
+    if (!poses) return console.warn(`[vcad-viewer] no motion "${name}"`), false;
+    if (typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+    this.player = { name, poses, k: 0, from: null, to: null, t0: 0, dur: 0, holdUntil: performance.now() + HOLD_MS, pausedUntil: 0 };
+    this._playLoop();
+    return true;
+  }
+
+  stop() {
+    this.player = null;
+    cancelAnimationFrame(this._playRaf);
+  }
+
+  // The pose `poses[k]` as absolute angles: offsets from the baked pose, by joint-name prefix.
+  // Offsets are pulled back toward the baked pose until the tool stays well inside the frame,
+  // whatever the canvas shape or the scene's camera.
+  _poseAngles(pose) {
+    for (let k = 1; k > 0.05; k *= 0.7) {
+      const q = this.kin.q.slice();
+      for (const j of this.scene.manifest.joints) {
+        if (j.link === this.kin.mount?.link) continue;
+        const short = j.name.split('_')[0];
+        q[j.link] = this.kin.clamp(j.link, this.kin.home[j.link] + k * (pose[short] ?? 0) * DEG);
+      }
+      if (this._inFrame(q)) return q;
+    }
+    return this.kin.q.slice();
+  }
+
+  _inFrame(q, margin = 0.12) {
+    const t = this.cam && this.kin.tool(q);
+    const s = t && this._project(t.p);
+    if (!s) return !this.cam;
+    const w = this.canvas.clientWidth;
+    const h = this.canvas.clientHeight;
+    return s[0] > w * margin && s[0] < w * (1 - margin) && s[1] > h * margin && s[1] < h * (1 - margin);
+  }
+
+  // Where the tool's grab point is on the canvas, in CSS px (null when there is no tool or it is behind the eye).
+  toolScreen() {
+    if (!this.cam || !this.kin?.mount) return null;
+    const t = this.kin.tool();
+    return t ? this._project(t.p) : null;
+  }
+
+  _playLoop() {
+    cancelAnimationFrame(this._playRaf);
+    const tick = () => {
+      const p = this.player;
+      if (!p || this.dead) return;
+      this._playRaf = requestAnimationFrame(tick);
+      const now = performance.now();
+      if (this.hand || now < p.pausedUntil || document.hidden || !this.onscreen) {
+        // Held, just let go, or out of sight: the loop waits, then moves on from wherever the arm is.
+        p.from = null;
+        p.holdUntil = 0;
+        return;
+      }
+      if (!p.from) {
+        if (now < p.holdUntil) return;
+        p.k = (p.k + 1) % p.poses.length;
+        p.from = this.kin.q.slice();
+        p.to = this._poseAngles(p.poses[p.k]);
+        const most = Math.max(...p.to.map((v, i) => Math.abs(v - p.from[i]))) / DEG;
+        p.dur = Math.max(MIN_MOVE_MS, (most / MOVE_DEG_PER_S) * 1000);
+        p.t0 = now;
+      }
+      const t = ease((now - p.t0) / p.dur);
+      this._setAngles(p.from.map((a, i) => a + (p.to[i] - a) * t));
+      this._invalidate();
+      if (now - p.t0 >= p.dur) {
+        p.from = null;
+        p.holdUntil = now + HOLD_MS;
+      }
+    };
+    this._playRaf = requestAnimationFrame(tick);
   }
 
   resize() {
@@ -467,27 +789,79 @@ class Viewer {
     const aspect = this.canvas.width / this.canvas.height;
     const d = cam.distance * Math.max(1, (cam.aspect ?? aspect) / aspect);
     const [tx, ty, tz] = cam.target;
-    this.renderer.setCamera(
-      tx + d * Math.cos(el) * Math.cos(az),
-      ty + d * Math.cos(el) * Math.sin(az),
-      tz + d * Math.sin(el),
-      tx,
-      ty,
-      tz,
-      cam.fov * DEG,
-    );
+    const eye = [tx + d * Math.cos(el) * Math.cos(az), ty + d * Math.cos(el) * Math.sin(az), tz + d * Math.sin(el)];
+    this.renderer.setCamera(eye[0], eye[1], eye[2], tx, ty, tz, cam.fov * DEG);
+    const f = norm(sub(cam.target, eye));
+    const r = norm(cross(f, [0, 0, 1]));
+    this.cam = { eye, f, r, u: cross(r, f), tan: Math.tan((cam.fov * DEG) / 2), aspect };
+  }
+
+  // World point -> CSS pixels in the canvas box.
+  _project(p) {
+    const c = this.cam;
+    const v = sub(p, c.eye);
+    const z = dot(v, c.f);
+    if (z <= 0) return null;
+    const x = dot(v, c.r) / z / (c.tan * c.aspect);
+    const y = dot(v, c.u) / z / c.tan;
+    return [(x * 0.5 + 0.5) * this.canvas.clientWidth, (0.5 - y * 0.5) * this.canvas.clientHeight];
+  }
+
+  // CSS pixels -> a ray direction from the eye.
+  _ray(px, py) {
+    const c = this.cam;
+    const x = ((px / this.canvas.clientWidth) * 2 - 1) * c.tan * c.aspect;
+    const y = (1 - (py / this.canvas.clientHeight) * 2) * c.tan;
+    return norm(add(c.f, add(scale(c.r, x), scale(c.u, y))));
+  }
+
+  _hitsTool(clientX, clientY) {
+    if (!this.grabbable || !this.cam || !this.kin?.mount) return false;
+    const t = this.kin.tool();
+    const s = t && this._project(t.p);
+    if (!s) return false;
+    const box = this.canvas.getBoundingClientRect();
+    return Math.hypot(clientX - box.left - s[0], clientY - box.top - s[1]) < GRAB_RADIUS_PX;
   }
 
   // ---- pointer
 
   _pointerDown(e) {
     if (this.dead || !this.view || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    this._interacted();
+    if (this._hitsTool(e.clientX, e.clientY)) {
+      const t = this.kin.tool();
+      const box = this.canvas.getBoundingClientRect();
+      const ray = this._ray(e.clientX - box.left, e.clientY - box.top);
+      // Drag in the plane through the grab point facing the camera; keep the offset from where it was caught.
+      const k = dot(sub(t.p, this.cam.eye), this.cam.f) / dot(ray, this.cam.f);
+      const hit = add(this.cam.eye, scale(ray, k));
+      this.hand = { id: e.pointerId, point: t.p, offset: sub(t.p, hit), axis: t.a };
+      this.canvas.setPointerCapture?.(e.pointerId);
+      this.canvas.style.cursor = 'grabbing';
+      if (this.player) this.player.pausedUntil = Infinity;
+      this.emit('grab', {});
+      return;
+    }
     this.pointer = { id: e.pointerId, x: e.clientX, y: e.clientY };
     this.canvas.setPointerCapture?.(e.pointerId);
     this.canvas.style.cursor = 'grabbing';
   }
 
   _pointerMove(e) {
+    if (this.hand && this.hand.id === e.pointerId && !this.dead) {
+      const box = this.canvas.getBoundingClientRect();
+      const ray = this._ray(e.clientX - box.left, e.clientY - box.top);
+      const k = dot(sub(this.hand.point, this.cam.eye), this.cam.f) / dot(ray, this.cam.f);
+      const target = add(add(this.cam.eye, scale(ray, k)), this.hand.offset);
+      target[2] = Math.max(target[2], 25); // not through the desk
+      this._setAngles(this.kin.ik(target, { axis: this.hand.axis }));
+      this._invalidate();
+      return;
+    }
+    if (!this.pointer && this.grabbable && e.pointerType === 'mouse') {
+      this.canvas.style.cursor = this._hitsTool(e.clientX, e.clientY) ? 'grab' : this.orbit ? 'grab' : '';
+    }
     const p = this.pointer;
     if (!p || p.id !== e.pointerId || this.dead) return;
     const dx = e.clientX - p.x;
@@ -502,12 +876,27 @@ class Viewer {
   }
 
   _pointerUp(e) {
+    if (this.hand && this.hand.id === e.pointerId) {
+      this.hand = null;
+      this.canvas.style.cursor = 'grab';
+      if (this.player) this.player.pausedUntil = performance.now() + RESUME_MS;
+      this.lastChange = performance.now();
+      this.emit('release', {});
+      this._kick();
+      return;
+    }
     if (!this.pointer || this.pointer.id !== e.pointerId) return;
     this.pointer = null;
     if (this.dead) return;
     this.canvas.style.cursor = 'grab';
     this.lastChange = performance.now();
     this._kick();
+  }
+
+  _interacted() {
+    if (this.interacted) return;
+    this.interacted = true;
+    this.emit('interact', {});
   }
 
   // ---- the loop
@@ -558,7 +947,7 @@ class Viewer {
       this.phase = 'draft';
       this.frame = 0;
     }
-    const still = !this.pointer && performance.now() - this.lastChange >= SETTLE_DELAY_MS;
+    const still = !this.pointer && !this.hand && performance.now() - this.lastChange >= SETTLE_DELAY_MS;
     // (A settle needs a measured draft pass to size itself: the first few after start-up are waited for.)
     if (this.phase === 'draft' && still && this.frame > 0 && (this.msPerPixel || this.frame >= 3)) {
       this.phase = 'settle';
@@ -571,13 +960,18 @@ class Viewer {
         // Held still with the pointer down: wait for it, burning nothing.
         return this.pointer ? false : SETTLE_DELAY_MS;
       }
-      if (this.frame === 0) this._setRenderSize(this._draftSize());
+      const moving = !!(this.pointer || this.hand || this.stream);
+      // A new size drops the motion history: keep the size while things keep moving.
+      if (this.frame === 0 && !(moving && this.motion)) this._setRenderSize(this._draftSize());
       this._applyCamera();
       const t0 = performance.now();
       // Under the pointer one sample a frame keeps the picture moving. A change
       // made from outside (a tool, a colour, a joint) has no such hurry: a few
       // samples go into the first frame it shows, so it is not a burst of noise.
-      const n = this.pointer || this.stream ? 1 : Math.min(DRAFT_BURST, DRAFT_SAMPLES - this.frame);
+      const n = moving ? 1 : Math.min(DRAFT_BURST, DRAFT_SAMPLES - this.frame);
+      // While things keep moving, the frames shown are blended (Renderer.setMotion): one sample a frame
+      // on its own is static.
+      if (moving !== this.motion) this.renderer.setMotion((this.motion = moving));
       let last;
       for (let i = 0; i < n; i++) last = this.renderer.render(++this.frame, i === n - 1);
       await last;
@@ -602,6 +996,7 @@ class Viewer {
 
     if (this.phase === 'settle') {
       if (this.frame === 0) {
+        if (this.motion) this.renderer.setMotion((this.motion = false));
         this._setRenderSize(this._fit(this._settlePixels()));
         this.batch = 1;
       }
@@ -658,6 +1053,9 @@ export async function createViewer(canvas, opts = {}) {
     loadScene: (url) => v.loadScene(url),
     setView: (az, el) => v.setView(az, el),
     setJoint: (name, degrees) => v.setJoint(name, degrees),
+    play: (name) => v.play(name),
+    toolScreen: () => v.toolScreen(),
+    stop: () => v.stop(),
     resize: () => v.resize(),
     destroy: () => v.destroy(),
     on: (type, fn) => v.on(type, fn),

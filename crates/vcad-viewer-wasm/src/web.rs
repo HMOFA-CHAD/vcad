@@ -97,7 +97,50 @@ struct Target {
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     size: (u32, u32),
+    /// Two `rgba16float` history frames for motion blending, ping-ponged:
+    /// `blend[k]` reads the traced frame and `history[k]`, writes
+    /// `history[1 - k]`; `show[k]` blits `history[k]`.
+    blend: [wgpu::BindGroup; 2],
+    show: [wgpu::BindGroup; 2],
 }
+
+/// Motion blending: a running blend of the frames shown while things move,
+/// with each pixel's history clipped to what its traced 3x3 neighbourhood
+/// allows (mean ± gamma·sigma), so a moving part leaves little trail and the
+/// one-sample grain averages out over about `1 / alpha` frames. Display
+/// space, no guides: cheap, and inside a browser's binding limits.
+const TAA_WGSL: &str = r#"
+struct P { alpha: f32, gamma: f32, reset: u32, pad: u32 }
+@group(0) @binding(0) var cur: texture_2d<f32>;
+@group(0) @binding(1) var prev: texture_2d<f32>;
+@group(0) @binding(2) var out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(cur);
+    if id.x >= size.x || id.y >= size.y { return; }
+    let q = vec2<i32>(id.xy);
+    let c = textureLoad(cur, q, 0).rgb;
+    if p.reset != 0u {
+        textureStore(out, q, vec4<f32>(c, 1.0));
+        return;
+    }
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let s = clamp(q + vec2<i32>(dx, dy), vec2<i32>(0), vec2<i32>(size) - 1);
+            let v = textureLoad(cur, s, 0).rgb;
+            m1 += v;
+            m2 += v * v;
+        }
+    }
+    m1 /= 9.0;
+    let sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));
+    let h = clamp(textureLoad(prev, q, 0).rgb, m1 - p.gamma * sigma, m1 + p.gamma * sigma);
+    textureStore(out, q, vec4<f32>(mix(h, c, p.alpha), 1.0));
+}
+"#;
 
 /// A baked scene traced into one canvas.
 #[wasm_bindgen]
@@ -115,6 +158,17 @@ pub struct Renderer {
     look_at: [f32; 3],
     fov: f32,
     look: Look,
+    taa: wgpu::ComputePipeline,
+    taa_layout: wgpu::BindGroupLayout,
+    taa_params: wgpu::Buffer,
+    /// Which history frame holds the latest blend; `None` when there is no
+    /// valid history (motion blending off, or just resized).
+    taa_latest: Option<usize>,
+    /// Blend the frames shown (see [`TAA_WGSL`]) rather than showing each
+    /// pass as it is.
+    motion: bool,
+    /// Passes traced in motion mode: each gets its own RNG seed.
+    motion_passes: u32,
 }
 
 const BLIT_WGSL: &str = r#"
@@ -215,7 +269,75 @@ impl Renderer {
             ..Default::default()
         });
 
+        let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let taa_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewer taa"),
+            entries: &[
+                tex(0),
+                tex(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let taa_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewer taa"),
+            source: wgpu::ShaderSource::Wgsl(TAA_WGSL.into()),
+        });
+        let taa = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("viewer taa"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("viewer taa"),
+                    bind_group_layouts: &[Some(&taa_layout)],
+                    ..Default::default()
+                }),
+            ),
+            module: &taa_module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let taa_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewer taa"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Ok(Renderer {
+            taa,
+            taa_layout,
+            taa_params,
+            taa_latest: None,
+            motion: false,
+            motion_passes: 0,
             surface,
             format,
             blit,
@@ -238,6 +360,16 @@ impl Renderer {
                 env: None,
             },
         })
+    }
+
+    /// Blend the frames shown while things move (see [`TAA_WGSL`]). Turning it
+    /// off drops the history; the next frame shown is the traced one again.
+    #[wasm_bindgen(js_name = setMotion)]
+    pub fn set_motion(&mut self, on: bool) {
+        self.motion = on;
+        if !on {
+            self.taa_latest = None;
+        }
     }
 
     /// Size the canvas's backing store, in device pixels. The traced image is
@@ -429,11 +561,19 @@ impl Renderer {
                 .map_err(js_err)?;
             self.pose_dirty = false;
         }
+        // In motion every pass is traced as a second frame: an even blend with
+        // the last pass plus the tracer's own edge-aware filter, with a fresh
+        // seed (frame 1 every pass would repeat one noise pattern).
+        let frame = if self.motion { 2 } else { frame };
         if frame == 1 {
             res.reset_accumulation(ctx);
         }
 
         let mut state = GpuRenderState::new(frame);
+        if self.motion {
+            self.motion_passes = self.motion_passes.wrapping_add(1);
+            state.seed = self.motion_passes;
+        }
         state.enable_edges = 0;
         state.stylize = 0;
         state.theme = self.look.theme;
@@ -453,6 +593,29 @@ impl Renderer {
 
         // Stretch it onto the canvas. A surface that is not ready (hidden
         // tab, mid-resize) skips the blit; the pass still accumulated.
+        // Motion blending folds this pass into the history and shows that.
+        let mut shown = &target.bind_group;
+        if present && self.motion {
+            let k = self.taa_latest.unwrap_or(0);
+            let params: [u32; 4] = [
+                0.2f32.to_bits(),
+                1.0f32.to_bits(),
+                self.taa_latest.is_none() as u32,
+                0,
+            ];
+            ctx.queue
+                .write_buffer(&self.taa_params, 0, bytemuck::cast_slice(&params));
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.taa);
+                pass.set_bind_group(0, &target.blend[k], &[]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            ctx.queue.submit(Some(encoder.finish()));
+            self.taa_latest = Some(1 - k);
+            shown = &target.show[1 - k];
+        }
         let frame_tex = match present.then(|| self.surface.get_current_texture()) {
             Some(
                 wgpu::CurrentSurfaceTexture::Success(t)
@@ -481,7 +644,7 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.blit);
-                pass.set_bind_group(0, &target.bind_group, &[]);
+                pass.set_bind_group(0, shown, &[]);
                 pass.draw(0..3, 0..1);
             }
             ctx.queue.submit(Some(encoder.finish()));
@@ -535,10 +698,75 @@ impl Renderer {
                 },
             ],
         });
+        let history: Vec<wgpu::TextureView> = (0..2)
+            .map(|_| {
+                ctx.device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("viewer taa history"),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        usage: wgpu::TextureUsages::STORAGE_BINDING
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            })
+            .collect();
+        let blend = |k: usize| {
+            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewer taa"),
+                layout: &self.taa_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&history[k]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&history[1 - k]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.taa_params.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let show = |k: usize| {
+            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewer blit"),
+                layout: &self.blit_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&history[k]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            })
+        };
+        let (blend, show) = ([blend(0), blend(1)], [show(0), show(1)]);
+        self.taa_latest = None;
         self.target = Some(Target {
             view,
             bind_group,
             size: (width, height),
+            blend,
+            show,
         });
     }
 }

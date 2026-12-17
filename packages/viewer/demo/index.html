@@ -55,6 +55,7 @@
       scene: sceneUrl(params.get('scene') ?? 'pro'),
       colorway: params.get('colorway') ?? undefined,
       tool: params.get('tool') ?? undefined,
+      grab: !params.has('nograb'),
     });
     window.viewer = viewer; // for poking at from the console
     say(`createViewer resolved after ${(performance.now() - t0).toFixed(0)} ms`);
@@ -81,6 +82,22 @@
     const show = (v) => { document.getElementById('angleValue').textContent = `${Number(v).toFixed(0)}°`; };
     angle.addEventListener('input', () => show(viewer.setJoint(joint.value, Number(angle.value)) ?? angle.value));
     show(angle.value);
+    // ?play: the stage's own motion loop; grab the tool to take over, let go and it resumes
+    if (params.has('play')) viewer.play(params.get('play') || 'showcase');
+    viewer.on('grab', () => say('grab'));
+    viewer.on('release', () => say('release'));
+    // ?sweep: swing the arm forever (a stand-in for the stage's motion, to judge a moving picture)
+    if (params.has('sweep')) {
+      const t1 = performance.now();
+      const loop = () => {
+        const t = (performance.now() - t1) / 1000;
+        viewer.setJoint('J1', 25 * Math.sin(t * 0.6));
+        viewer.setJoint('J4', 40 + 20 * Math.sin(t * 0.9));
+        viewer.setJoint('J6', -30 + 25 * Math.sin(t * 0.7));
+        requestAnimationFrame(loop);
+      };
+      loop();
+    }
   }
 </script>
 </body>
