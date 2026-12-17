@@ -4,7 +4,7 @@
   "date": "2026-12-17",
   "category": "feat",
   "title": "@vcad/viewer: the path tracer in a browser",
-  "summary": "A two-file WebGPU viewer (viewer.js + wasm) that path-traces a baked, jointed scene: orbit, pose joints, swap colourways and tools without re-uploading geometry.",
+  "summary": "A two-file WebGPU viewer that path-traces a baked, jointed scene: orbit, pose joints, swap colourways and tools, play a motion loop, and grab the tool to drag the arm (IK).",
   "features": [
     "rendering",
     "raytrace",

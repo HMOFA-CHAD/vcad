@@ -564,7 +564,13 @@ impl Renderer {
         // In motion every pass is traced as a second frame: an even blend with
         // the last pass plus the tracer's own edge-aware filter, with a fresh
         // seed (frame 1 every pass would repeat one noise pattern).
-        let frame = if self.motion { 2 } else { frame };
+        // Until the blend has a history (the start of a motion, or after a
+        // resize) passes accumulate as usual from the caller's frame 1; after
+        // that each pass is a second frame, blended once with the last.
+        let frame = match (self.motion, self.taa_latest) {
+            (true, Some(_)) => 2,
+            _ => frame,
+        };
         if frame == 1 {
             res.reset_accumulation(ctx);
         }

@@ -302,7 +302,8 @@ const MOTIONS = {
 };
 const MOVE_DEG_PER_S = 38; // the fastest joint's speed through a move
 const MIN_MOVE_MS = 1400;
-const HOLD_MS = 3200; // long enough to settle sharp
+const HOLD_MS = 6000; // the most a pose is held; it moves on sooner once the picture has settled
+const HOLD_AFTER_SETTLE_MS = 1500;
 const RESUME_MS = 3000; // after a hand lets go, before the loop picks up again
 const GRAB_RADIUS_PX = 56; // how close to the tool a press grabs it (CSS px)
 
@@ -500,6 +501,9 @@ class Viewer {
     if (!(this.colorway in manifest.colorways)) this.colorway = manifest.defaultColorway ?? ways[0];
     this.renderer.setMaterialBase(ways.indexOf(this.colorway) * perWay);
     this.kin = new Kinematics(manifest);
+    // A move or a hand from the old rig means nothing on this one.
+    this.hand = null;
+    if (this.player) this.player.from = null;
     for (const j of manifest.joints) this.kin.q[j.link] = this.renderer.setAngle(j.link, (j.value ?? 0) * DEG);
     this._reach();
     // The camera's direction is the viewer's, kept across scenes; where it
@@ -637,7 +641,7 @@ class Viewer {
     const poses = MOTIONS[name];
     if (!poses) return console.warn(`[vcad-viewer] no motion "${name}"`), false;
     if (typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
-    this.player = { name, poses, k: 0, from: null, to: null, t0: 0, dur: 0, holdUntil: performance.now() + HOLD_MS, pausedUntil: 0 };
+    this.player = { name, poses, k: 0, from: null, to: null, t0: 0, dur: 0, holdUntil: performance.now() + HOLD_MS, pausedUntil: 0, settling: true };
     this._playLoop();
     return true;
   }
@@ -660,7 +664,7 @@ class Viewer {
       }
       if (this._inFrame(q)) return q;
     }
-    return this.kin.q.slice();
+    return null;
   }
 
   _inFrame(q, margin = 0.12) {
@@ -695,8 +699,10 @@ class Viewer {
       if (!p.from) {
         if (now < p.holdUntil) return;
         p.k = (p.k + 1) % p.poses.length;
+        const to = this._poseAngles(p.poses[p.k]);
+        if (!to) return; // no version of this pose keeps the tool in frame: on to the next
         p.from = this.kin.q.slice();
-        p.to = this._poseAngles(p.poses[p.k]);
+        p.to = to;
         const most = Math.max(...p.to.map((v, i) => Math.abs(v - p.from[i]))) / DEG;
         p.dur = Math.max(MIN_MOVE_MS, (most / MOVE_DEG_PER_S) * 1000);
         p.t0 = now;
@@ -707,6 +713,7 @@ class Viewer {
       if (now - p.t0 >= p.dur) {
         p.from = null;
         p.holdUntil = now + HOLD_MS;
+        p.settling = true;
       }
     };
     this._playRaf = requestAnimationFrame(tick);
@@ -968,10 +975,13 @@ class Viewer {
       // Under the pointer one sample a frame keeps the picture moving. A change
       // made from outside (a tool, a colour, a joint) has no such hurry: a few
       // samples go into the first frame it shows, so it is not a burst of noise.
-      const n = moving ? 1 : Math.min(DRAFT_BURST, DRAFT_SAMPLES - this.frame);
       // While things keep moving, the frames shown are blended (Renderer.setMotion): one sample a frame
-      // on its own is static.
-      if (moving !== this.motion) this.renderer.setMotion((this.motion = moving));
+      // on its own is static. Blending stays on until the settle takes over, so stopping is not a
+      // blurred -> grainy -> sharp pop.
+      // The first moving frame is a short burst, so the blend starts from a few samples rather than one.
+      const starting = moving && !this.motion;
+      if (starting) this.renderer.setMotion((this.motion = true));
+      const n = this.motion && !starting ? 1 : Math.min(DRAFT_BURST, DRAFT_SAMPLES - this.frame);
       let last;
       for (let i = 0; i < n; i++) last = this.renderer.render(++this.frame, i === n - 1);
       await last;
@@ -1021,6 +1031,11 @@ class Viewer {
       this.stats.settleMs = performance.now() - this.settleStart;
       this.stats.settleSize = [...this.renderSize];
       this.stats.samples = this.frame;
+      // The motion loop holds a pose until its picture is sharp, then a little longer.
+      if (this.player?.settling) {
+        this.player.settling = false;
+        this.player.holdUntil = Math.min(this.player.holdUntil, performance.now() + HOLD_AFTER_SETTLE_MS);
+      }
       this.emit('settled', { ...this.stats });
       return false;
     }
