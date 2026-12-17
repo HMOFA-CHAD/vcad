@@ -126,6 +126,14 @@ const RIG: [Panel; 4] = [
 /// balance, not just the level.
 pub const RADIANCE_PER_WATT: f32 = 1.0;
 
+/// The edge bevel's radius, millimetres: `studio.py`'s Bevel node.
+pub const BEVEL_MM: f32 = 0.6;
+/// How far either way roughness wanders: `studio.py`'s noise map range.
+pub const GRAIN_AMPLITUDE: f32 = 0.04;
+/// The roughness grain's cell, millimetres (Blender's noise at scale 180 over
+/// a link-sized object, roughly).
+pub const GRAIN_CELL_MM: f32 = 0.6;
+
 /// The studio set for one product: its theme, where the rig is centred and
 /// how big the product is. Fixed for a scene, so the lights do not swim as
 /// the arm moves.
@@ -179,7 +187,8 @@ impl Studio {
 
     /// Everything but the lights: no background (black, zero coverage, the
     /// page goes in after), the floor as a shadow catcher, straight alpha,
-    /// AgX, the room fill, and the panels kept out of the camera's sight.
+    /// AgX, the room fill, the panels kept out of the camera's sight, and
+    /// the studio finish (0.6 mm edge bevel, roughness grain of ±0.04).
     pub fn apply(&self, state: &mut GpuRenderState) {
         let fill = self.theme.fill();
         state.background_mode = BACKGROUND_BLACK;
@@ -191,6 +200,8 @@ impl Studio {
         state.env_horizon = state.env_zenith;
         state.env_ground = state.env_zenith;
         state.env_intensity = 1.0;
+        let mm = self.units_per_metre / 1000.0;
+        state.set_studio_finish(BEVEL_MM * mm, GRAIN_AMPLITUDE, GRAIN_CELL_MM * mm);
         // Cycles clamps indirect samples at 8, scaled as a whole; kosm's
         // clamp is per channel, which would grey the orange rim's bounce.
         // Loose enough to leave it be.
