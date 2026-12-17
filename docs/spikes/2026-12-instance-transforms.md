@@ -89,7 +89,7 @@ The arm itself renders posed through the instance path. The images are the desk 
 1. **Partial geometry write in kosm-render.** `ResidentScene::write_geometry(ctx, slab, offset, bytes)`, with a test that a partial write renders the same as a full `update_scene` and that out-of-range, overrunning and unaligned writes are refused.
    - Commit `b704f9f` on branch `claude/instance-partial-write` of `muni-works/kosm` (local worktree `~/Developer/kosm-instance-write`). **Not pushed**, so vcad's pinned rev does not have it yet.
    - `arm_bench` uses it behind the `kosm-partial-write` feature. A pose is 816 bytes instead of every slab: **about 0.5 ms** for upload + reset against 12 ms the old way on the same loaded machine (5.4–6.1 ms on a quiet one).
-   - To turn it on for real: push the kosm branch, bump the rev in the workspace `[patch.crates-io]`, delete the feature.
+   - Since merged as muni-works/kosm#43 (`044cee6`); vcad's pin is on it and the feature is gone, so `arm_bench` always uploads the instance records only (`ARM_BENCH_FULL_UPLOAD=1` for the old way).
 2. **Triangle hit refinement.** See Evidence above.
 3. **Compact triangle record.** See "Baked scene size".
 
@@ -212,7 +212,6 @@ cd ~/Developer/rose/arm && ROSE_ARM=v10 uv run -q --with numpy --with manifold3d
 for l in base turret upper upperd fore yoke wrist tool; do vcad export OUT/$l.loon OUT/$l.stl; done
 cargo run --release -p vcad-kernel-raytrace --features gpu --example arm_bench -- OUT 400x300 600x450
 cargo test -p vcad-kernel-raytrace --features gpu --test instanced_scene -- --ignored
-# with the partial pose upload, against the local kosm branch (the flag goes before the subcommand)
-cargo --config "patch.crates-io.kosm-render.path=\"$HOME/Developer/kosm-instance-write/crates/kosm-render\"" \
-  run --release -p vcad-kernel-raytrace --features kosm-partial-write --example arm_bench -- OUT 400x300 600x450
+# the old way, rewriting every slab per pose, for comparison
+ARM_BENCH_FULL_UPLOAD=1 cargo run --release -p vcad-kernel-raytrace --features gpu --example arm_bench -- OUT 400x300
 ```

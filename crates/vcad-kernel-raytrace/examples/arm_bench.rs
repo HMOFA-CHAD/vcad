@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use vcad_kernel_gpu::GpuContext;
 use vcad_kernel_math::{Dir3, Transform, Vec3};
-#[cfg(feature = "kosm-partial-write")]
-use vcad_kernel_raytrace::gpu::INSTANCE_SLAB;
-use vcad_kernel_raytrace::gpu::{GpuCamera, GpuGeometry, GpuMaterial, GpuRenderState, GpuScene};
+use vcad_kernel_raytrace::gpu::{
+    GpuCamera, GpuGeometry, GpuMaterial, GpuRenderState, GpuScene, INSTANCE_SLAB,
+};
 use vcad_kernel_raytrace::{BrepBvh, Bvh};
 use vcad_kernel_tessellate::TriangleMesh;
 
@@ -180,9 +180,7 @@ fn main() {
     };
     let out_dir = std::env::var("ARM_BENCH_OUT").ok();
     // The old way: rewrite every slab per pose, for comparison.
-    // (Always the case without the `kosm-partial-write` feature.)
-    let full_upload =
-        std::env::var("ARM_BENCH_FULL_UPLOAD").is_ok() || !cfg!(feature = "kosm-partial-write");
+    let full_upload = std::env::var("ARM_BENCH_FULL_UPLOAD").is_ok();
     println!(
         "pose upload: {}",
         if full_upload {
@@ -340,15 +338,12 @@ fn main() {
             for (i, x) in fk(&links, &qq).iter().enumerate() {
                 scene.set_instance_transform(i, x);
             }
-            #[cfg(feature = "kosm-partial-write")]
             if full_upload {
                 res.update_scene(ctx, &scene);
             } else {
                 res.write_geometry(ctx, INSTANCE_SLAB, 0, scene.instance_records())
                     .expect("pose write");
             }
-            #[cfg(not(feature = "kosm-partial-write"))]
-            res.update_scene(ctx, &scene);
             res.reset_accumulation(ctx);
             wait(ctx);
             upload.push(ms(t.elapsed()));

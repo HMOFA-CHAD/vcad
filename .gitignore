@@ -80,3 +80,6 @@ examples/fields/**/tc/*.tc
 
 # launch page kernel copy (packages/app/scripts/copy-launch-kernel.mjs)
 packages/app/public/launch/kernel/
+
+# @vcad/viewer: baked scenes are build output (packages/viewer/bake)
+packages/viewer/scenes/

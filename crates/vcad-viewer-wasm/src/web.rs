@@ -1,0 +1,550 @@
+//! The browser surface: one device, one pipeline, and a [`Renderer`] per
+//! canvas.
+//!
+//! Deliberately low-level. Policy — when to draft, when to settle, how the
+//! pointer orbits, what a colourway is — lives in `packages/viewer`'s
+//! JavaScript; this module only uploads, poses, traces one pass and puts it
+//! on the canvas.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use kosm_render::gpu::{
+    depth_for_frame, wgpu, GpuCamera, GpuContext, GpuRenderState, RayTracePipeline, ResidentScene,
+    DEFAULT_ENV_INTENSITY, DEFAULT_FIREFLY_CLAMP, DEFAULT_MAX_DEPTH,
+};
+use wasm_bindgen::prelude::*;
+
+use crate::rig::{Rig, NODES_SLAB, TRIANGLES_SLAB};
+use crate::scene::{self, SlabScene};
+
+thread_local! {
+    /// The tracer, built once: its WGSL is ~3k lines and every canvas on the
+    /// page shares the one device.
+    static PIPELINE: RefCell<Option<Rc<RayTracePipeline>>> = const { RefCell::new(None) };
+    /// Where device loss and validation errors go (`(kind, message)`).
+    static ON_ERROR: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+}
+
+fn js_err(e: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
+
+fn report(kind: &str, message: &str) {
+    web_sys::console::error_1(&format!("[vcad-viewer] {kind}: {message}").into());
+    let handler = ON_ERROR.with(|h| h.borrow().clone());
+    if let Some(f) = handler {
+        let _ = f.call2(&JsValue::NULL, &kind.into(), &message.into());
+    }
+}
+
+/// A JS function carried into a wgpu callback. wgpu asks for `Send`; on
+/// single-threaded wasm (the only target this module builds for, and
+/// kosm-render refuses to build with atomics) nothing ever crosses a thread.
+struct Sendable(js_sys::Function);
+unsafe impl Send for Sendable {}
+
+/// Bring up the device and compile the tracer. Resolves once both exist;
+/// rejects with the reason otherwise (no WebGPU, no adapter, no device, or a
+/// shader the driver refused). Safe to call again.
+#[wasm_bindgen]
+pub async fn init() -> Result<(), JsValue> {
+    console_error_panic_hook::set_once();
+    if PIPELINE.with(|p| p.borrow().is_some()) {
+        return Ok(());
+    }
+    let ctx = GpuContext::init().await.map_err(js_err)?;
+    // kosm-render routes uncaptured errors to stderr, which a browser does
+    // not have: without this a bad bind group is a silent black canvas.
+    ctx.device
+        .on_uncaptured_error(Arc::new(|e| report("gpu", &e.to_string())));
+    ctx.device.set_device_lost_callback(|reason, message| {
+        report("lost", &format!("{reason:?}: {message}"))
+    });
+
+    let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = RayTracePipeline::new(ctx, &scene::module());
+    let refused = scope.pop().await;
+    let pipeline = pipeline.map_err(js_err)?;
+    if let Some(e) = refused {
+        return Err(js_err(format!("the tracer shader was refused: {e}")));
+    }
+    PIPELINE.with(|p| *p.borrow_mut() = Some(Rc::new(pipeline)));
+    Ok(())
+}
+
+/// Route device loss (`"lost"`) and GPU validation errors (`"gpu"`) to
+/// `handler(kind, message)`. One handler for the page; pass `null` to clear.
+#[wasm_bindgen(js_name = setErrorHandler)]
+pub fn set_error_handler(handler: Option<js_sys::Function>) {
+    ON_ERROR.with(|h| *h.borrow_mut() = handler);
+}
+
+/// The settings a pass is traced with, beyond the scene itself.
+#[derive(Clone, Copy)]
+struct Look {
+    theme: u32,
+    background: u32,
+    ground: u32,
+    max_depth: u32,
+    env_intensity: f32,
+    firefly_clamp: f32,
+    env: Option<[[f32; 3]; 3]>,
+}
+
+struct Target {
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    size: (u32, u32),
+}
+
+/// A baked scene traced into one canvas.
+#[wasm_bindgen]
+pub struct Renderer {
+    surface: wgpu::Surface<'static>,
+    format: wgpu::TextureFormat,
+    blit: wgpu::RenderPipeline,
+    blit_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    target: Option<Target>,
+    scene: Option<ResidentScene>,
+    rig: Rig,
+    pose_dirty: bool,
+    eye: [f32; 3],
+    look_at: [f32; 3],
+    fov: f32,
+    look: Look,
+}
+
+const BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: V;
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    return o;
+}
+@fragment fn fs(v: V) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSampleLevel(src, smp, v.uv, 0.0).rgb, 1.0);
+}
+"#;
+
+#[wasm_bindgen]
+impl Renderer {
+    /// Attach to `canvas`. `format` is `navigator.gpu.getPreferredCanvasFormat()`.
+    /// [`init`] must have resolved first.
+    #[wasm_bindgen(constructor)]
+    pub fn new(canvas: web_sys::HtmlCanvasElement, format: &str) -> Result<Renderer, JsValue> {
+        let ctx = GpuContext::require().map_err(js_err)?;
+        // The tracer writes display-encoded bytes, so neither format is sRGB.
+        let format = match format {
+            "rgba8unorm" => wgpu::TextureFormat::Rgba8Unorm,
+            _ => wgpu::TextureFormat::Bgra8Unorm,
+        };
+        // kosm-render keeps its `Instance` to itself. On the WebGPU backend
+        // an instance is only a handle to `navigator.gpu`, and a canvas
+        // context configures against any device, so a second one is fine.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+            .map_err(js_err)?;
+
+        let device = &ctx.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewer blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+        });
+        let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewer blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewer blit"),
+            bind_group_layouts: &[Some(&blit_layout)],
+            ..Default::default()
+        });
+        let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("viewer blit"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("viewer blit"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        Ok(Renderer {
+            surface,
+            format,
+            blit,
+            blit_layout,
+            sampler,
+            target: None,
+            scene: None,
+            rig: Rig::default(),
+            pose_dirty: false,
+            eye: [1000.0, -1000.0, 600.0],
+            look_at: [0.0; 3],
+            fov: 0.6,
+            look: Look {
+                theme: 1,
+                background: 0,
+                ground: 0,
+                max_depth: DEFAULT_MAX_DEPTH,
+                env_intensity: DEFAULT_ENV_INTENSITY,
+                firefly_clamp: DEFAULT_FIREFLY_CLAMP,
+                env: None,
+            },
+        })
+    }
+
+    /// Size the canvas's backing store, in device pixels. The traced image is
+    /// stretched to it, whatever [`Renderer::set_render_size`] says.
+    #[wasm_bindgen(js_name = setCanvasSize)]
+    pub fn set_canvas_size(&mut self, width: u32, height: u32) -> Result<(), JsValue> {
+        let ctx = GpuContext::require().map_err(js_err)?;
+        self.surface.configure(
+            &ctx.device,
+            &wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: self.format,
+                width: width.max(1),
+                height: height.max(1),
+                present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                view_formats: vec![],
+                color_space: wgpu::SurfaceColorSpace::Auto,
+            },
+        );
+        Ok(())
+    }
+
+    /// Replace the scene. `nodes` and `triangles` are the two slabs at their
+    /// full allocated size (baked bytes first, then zeroed room for tools);
+    /// the flat tables are documented on [`Rig::from_flat`],
+    /// [`scene::materials_from_flat`] and [`scene::lights_from_flat`].
+    #[wasm_bindgen(js_name = loadScene)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_scene(
+        &mut self,
+        nodes: Vec<u8>,
+        triangles: Vec<u8>,
+        links: &[f32],
+        instances: &[f32],
+        materials: &[f32],
+        lights: &[f32],
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        let ctx = GpuContext::require().map_err(js_err)?;
+        let pipeline = pipeline()?;
+        let rig = Rig::from_flat(links, instances)?;
+        let packed = SlabScene {
+            nodes,
+            triangles,
+            materials: scene::materials_from_flat(materials)?,
+            lights: scene::lights_from_flat(lights)?,
+        };
+        packed.validate()?;
+        let (width, height) = (width.max(1), height.max(1));
+        match &mut self.scene {
+            Some(res) => {
+                res.update_scene(ctx, &packed);
+                if res.size() != (width, height) {
+                    res.resize(ctx, width, height);
+                }
+            }
+            None => self.scene = Some(pipeline.resident_scene(ctx, &packed, width, height)),
+        }
+        self.rig = rig;
+        self.pose_dirty = true;
+        self.make_target(ctx, width, height);
+        Ok(())
+    }
+
+    /// Overwrite part of the node slab (`triangles == false`) or the
+    /// triangle slab in place: how a tool chunk lands in the room the scene
+    /// was allocated with. Never grows a slab.
+    #[wasm_bindgen(js_name = writeChunk)]
+    pub fn write_chunk(
+        &mut self,
+        triangles: bool,
+        offset: u32,
+        bytes: &[u8],
+    ) -> Result<(), JsValue> {
+        let ctx = GpuContext::require().map_err(js_err)?;
+        let res = self.scene.as_mut().ok_or_else(|| js_err("no scene"))?;
+        let slab = if triangles {
+            TRIANGLES_SLAB
+        } else {
+            NODES_SLAB
+        };
+        res.write_geometry(ctx, slab, offset as u64, bytes)
+            .map_err(js_err)
+    }
+
+    /// The resolution passes are traced at. Reallocates the frame targets.
+    #[wasm_bindgen(js_name = setRenderSize)]
+    pub fn set_render_size(&mut self, width: u32, height: u32) -> Result<(), JsValue> {
+        let ctx = GpuContext::require().map_err(js_err)?;
+        let (width, height) = (width.max(1), height.max(1));
+        let res = self.scene.as_mut().ok_or_else(|| js_err("no scene"))?;
+        if res.size() != (width, height) {
+            res.resize(ctx, width, height);
+            self.make_target(ctx, width, height);
+        }
+        Ok(())
+    }
+
+    /// Set link `link`'s joint angle in radians, clamped to its range.
+    /// Returns the angle set (NaN for a link that does not exist).
+    #[wasm_bindgen(js_name = setAngle)]
+    pub fn set_angle(&mut self, link: u32, radians: f64) -> f64 {
+        self.pose_dirty = true;
+        self.rig
+            .set_angle(link as usize, radians)
+            .unwrap_or(f64::NAN)
+    }
+
+    /// Show or hide an instance.
+    #[wasm_bindgen(js_name = setVisible)]
+    pub fn set_visible(&mut self, instance: u32, visible: bool) {
+        self.pose_dirty = true;
+        self.rig.set_visible(instance as usize, visible);
+    }
+
+    /// Pick the live material table: the offset of a colourway's first
+    /// material in the table [`Renderer::load_scene`] was given.
+    #[wasm_bindgen(js_name = setMaterialBase)]
+    pub fn set_material_base(&mut self, base: u32) {
+        self.pose_dirty = true;
+        self.rig.set_material_base(base);
+    }
+
+    /// Place the camera: eye, target, vertical field of view in radians. Z is up.
+    #[wasm_bindgen(js_name = setCamera)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_camera(&mut self, ex: f32, ey: f32, ez: f32, tx: f32, ty: f32, tz: f32, fov: f32) {
+        self.eye = [ex, ey, ez];
+        self.look_at = [tx, ty, tz];
+        self.fov = fov;
+    }
+
+    /// Renderer settings: backdrop theme (0 dark, 1 light), background mode
+    /// (0 backdrop, 1 lighting environment, 2 black), the implicit ground
+    /// plane at z = 0, the bounce ceiling, and the firefly clamp.
+    #[wasm_bindgen(js_name = setLook)]
+    pub fn set_look(
+        &mut self,
+        theme: u32,
+        background: u32,
+        ground: bool,
+        max_depth: u32,
+        firefly_clamp: f32,
+    ) {
+        self.look.theme = theme;
+        self.look.background = background;
+        self.look.ground = ground as u32;
+        self.look.max_depth = max_depth.max(1);
+        self.look.firefly_clamp = firefly_clamp;
+    }
+
+    /// The analytic gradient the scene is lit by: nine floats (zenith,
+    /// horizon and ground radiance, linear RGB) and an overall intensity.
+    #[wasm_bindgen(js_name = setEnvironment)]
+    pub fn set_environment(&mut self, gradient: &[f32], intensity: f32) {
+        if gradient.len() == 9 {
+            self.look.env = Some([
+                [gradient[0], gradient[1], gradient[2]],
+                [gradient[3], gradient[4], gradient[5]],
+                [gradient[6], gradient[7], gradient[8]],
+            ]);
+        }
+        self.look.env_intensity = intensity;
+    }
+
+    /// Trace one pass and put the running average on the canvas.
+    ///
+    /// `frame` is 1-based: 1 starts a fresh average (call it after anything
+    /// changed), each later frame adds one sample per pixel. A pending pose,
+    /// visibility or colourway change is uploaded first — the instance
+    /// records only. Returns a promise that resolves when the GPU has
+    /// finished the pass, which is the caller's back-pressure and its clock.
+    ///
+    /// With `present` false the pass is traced and accumulated but the canvas
+    /// keeps what it shows: the first passes of a fresh average are noisier
+    /// than the draft they would replace.
+    pub fn render(&mut self, frame: u32, present: bool) -> Result<js_sys::Promise, JsValue> {
+        let ctx = GpuContext::require().map_err(js_err)?;
+        let pipeline = pipeline()?;
+        let res = self.scene.as_mut().ok_or_else(|| js_err("no scene"))?;
+        let target = self.target.as_ref().ok_or_else(|| js_err("no target"))?;
+        let frame = frame.max(1);
+
+        if self.pose_dirty {
+            res.write_geometry(ctx, NODES_SLAB, 0, &self.rig.records())
+                .map_err(js_err)?;
+            self.pose_dirty = false;
+        }
+        if frame == 1 {
+            res.reset_accumulation(ctx);
+        }
+
+        let mut state = GpuRenderState::new(frame);
+        state.enable_edges = 0;
+        state.stylize = 0;
+        state.theme = self.look.theme;
+        state.background_mode = self.look.background;
+        state.ground_enabled = self.look.ground;
+        state.max_depth = depth_for_frame(frame, self.look.max_depth);
+        state.firefly_clamp = self.look.firefly_clamp;
+        state.env_intensity = self.look.env_intensity;
+        if let Some([zenith, horizon, ground]) = self.look.env {
+            state.env_zenith = [zenith[0], zenith[1], zenith[2], 0.0];
+            state.env_horizon = [horizon[0], horizon[1], horizon[2], 0.0];
+            state.env_ground = [ground[0], ground[1], ground[2], 0.0];
+        }
+        let (w, h) = target.size;
+        let camera = GpuCamera::new(self.eye, self.look_at, [0.0, 0.0, 1.0], self.fov, w, h);
+        pipeline.render_resident_into(ctx, res, &camera, state, &target.view);
+
+        // Stretch it onto the canvas. A surface that is not ready (hidden
+        // tab, mid-resize) skips the blit; the pass still accumulated.
+        let frame_tex = match present.then(|| self.surface.get_current_texture()) {
+            Some(
+                wgpu::CurrentSurfaceTexture::Success(t)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(t),
+            ) => Some(t),
+            _ => None,
+        };
+        if let Some(frame_tex) = frame_tex {
+            let view = frame_tex.texture.create_view(&Default::default());
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("viewer blit"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.blit);
+                pass.set_bind_group(0, &target.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            ctx.queue.submit(Some(encoder.finish()));
+            ctx.queue.present(frame_tex);
+        }
+
+        let queue = ctx.queue.clone();
+        Ok(js_sys::Promise::new(&mut |resolve, _reject| {
+            let resolve = Sendable(resolve);
+            queue.on_submitted_work_done(move || {
+                let resolve = resolve;
+                let _ = resolve.0.call0(&JsValue::NULL);
+            });
+        }))
+    }
+
+    fn make_target(&mut self, ctx: &GpuContext, width: u32, height: u32) {
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|t| t.size == (width, height))
+        {
+            return;
+        }
+        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewer blit"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        self.target = Some(Target {
+            view,
+            bind_group,
+            size: (width, height),
+        });
+    }
+}
+
+fn pipeline() -> Result<Rc<RayTracePipeline>, JsValue> {
+    PIPELINE
+        .with(|p| p.borrow().clone())
+        .ok_or_else(|| js_err("init() has not resolved"))
+}

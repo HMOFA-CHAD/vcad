@@ -17,6 +17,8 @@
 //!
 //! ```text
 //! node 0          header: is_leaf = 2 (INSTANCED), left_or_first = count,
+//!                 right_or_count = material base (added to every material
+//!                 index a hit reports; see `set_material_base`),
 //!                 aabb = union of the instances' world bounds
 //! node 1 + 2i     instance i: aabb = world bounds, left_or_first = BLAS root
 //! node 2 + 2i     instance i: world -> local as three rows of a 3x4 matrix,
@@ -174,6 +176,17 @@ impl GpuScene {
         }
         self.bvh_nodes[0].aabb_min = [lo[0], lo[1], lo[2], 0.0];
         self.bvh_nodes[0].aabb_max = [hi[0], hi[1], hi[2], 0.0];
+    }
+
+    /// Offset every material index a hit reports by `base`.
+    ///
+    /// For a scene whose `materials` holds several tables back to back (one
+    /// per colourway, each indexed the way the triangles were packed): the
+    /// base picks the live one. It is one word of the header record, so
+    /// switching is a 48-byte partial write.
+    pub fn set_material_base(&mut self, base: u32) {
+        assert!(self.instance_count() > 0, "not an instanced scene");
+        self.bvh_nodes[0].right_or_count = base;
     }
 
     /// Size of the instance records: what a per-frame pose update has to

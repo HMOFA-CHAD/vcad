@@ -1,0 +1,147 @@
+//! A baked scene as the renderer sees it: five opaque geometry slabs, a
+//! material table and a light rig.
+//!
+//! The slabs are `vcad_kernel_raytrace::gpu::GpuScene`'s, written by the
+//! offline bake and read here as bytes. This crate never interprets them
+//! beyond the instance records at the front of the node slab (see
+//! [`crate::rig`]); the WGSL that does is that crate's, composed in below.
+
+use kosm_render::gpu::{
+    storage_entry, GeometryModule, GeometrySlab, GpuAreaLight, GpuGeometry, GpuMaterial, SceneRef,
+};
+
+use crate::rig::{NODES_SLAB, NODE_BYTES, TRIANGLES_SLAB, TRIANGLE_BYTES};
+
+/// vcad's geometry module: trimmed analytic faces and mesh triangles behind
+/// rigid instances. The same WGSL `vcad_kernel_raytrace::gpu::BrepGeometry`
+/// composes, taken from its source tree so the kernel is not linked.
+pub fn module() -> GeometryModule {
+    GeometryModule {
+        wgsl: format!(
+            "{}\n{}",
+            include_str!("../../vcad-kernel-raytrace/src/gpu/shaders/surface.wgsl"),
+            include_str!("../../vcad-kernel-raytrace/src/gpu/shaders/brep.wgsl"),
+        ),
+        layout: (1..=5).map(storage_entry).collect(),
+    }
+}
+
+/// A mesh-only instanced scene, ready to upload.
+pub struct SlabScene {
+    /// BVH nodes, instance records first. May be longer than what is baked:
+    /// the tail is room for tool chunks written later.
+    pub nodes: Vec<u8>,
+    /// Mesh triangles, with the same kind of tail.
+    pub triangles: Vec<u8>,
+    /// Every colourway's material table, back to back.
+    pub materials: Vec<GpuMaterial>,
+    /// The light rig.
+    pub lights: Vec<GpuAreaLight>,
+}
+
+/// A mesh scene has no analytic surfaces, faces or trim loops, but a
+/// zero-length storage buffer is invalid: each of those slabs is one zeroed
+/// record nothing indexes.
+static EMPTY: [u8; 256] = [0; 256];
+
+impl SlabScene {
+    /// Refuse slabs the shader could read out of bounds or misaligned.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.nodes.len() < 3 * NODE_BYTES || !self.nodes.len().is_multiple_of(NODE_BYTES) {
+            return Err(format!(
+                "node slab is {} bytes, not a whole number of {NODE_BYTES}-byte nodes",
+                self.nodes.len()
+            ));
+        }
+        if self.triangles.is_empty() || !self.triangles.len().is_multiple_of(TRIANGLE_BYTES) {
+            return Err(format!(
+                "triangle slab is {} bytes, not a whole number of {TRIANGLE_BYTES}-byte triangles",
+                self.triangles.len()
+            ));
+        }
+        if self.materials.is_empty() {
+            return Err("no materials".into());
+        }
+        Ok(())
+    }
+}
+
+impl GpuGeometry for SlabScene {
+    fn slabs(&self) -> Vec<GeometrySlab<'_>> {
+        let mut out: Vec<GeometrySlab<'_>> = ["Surfaces", "Faces", "", "Trim Vertices", ""]
+            .into_iter()
+            .map(|label| GeometrySlab {
+                label,
+                bytes: &EMPTY,
+            })
+            .collect();
+        out[NODES_SLAB] = GeometrySlab {
+            label: "BVH Nodes",
+            bytes: &self.nodes,
+        };
+        out[TRIANGLES_SLAB] = GeometrySlab {
+            label: "Triangles",
+            bytes: &self.triangles,
+        };
+        out
+    }
+}
+
+impl<'a> From<&'a SlabScene> for SceneRef<'a> {
+    fn from(s: &'a SlabScene) -> Self {
+        SceneRef {
+            geometry: s,
+            materials: &s.materials,
+            lights: &s.lights,
+            environment: None,
+        }
+    }
+}
+
+/// Floats per material in [`materials_from_flat`].
+pub const MATERIAL_FLOATS: usize = 8;
+
+/// Materials from the loader's flat table: `r g b metallic roughness
+/// clearcoat clearcoat_roughness sheen` each, linear colour. Everything else
+/// is the renderer's default dielectric.
+pub fn materials_from_flat(flat: &[f32]) -> Result<Vec<GpuMaterial>, String> {
+    if flat.is_empty() || !flat.len().is_multiple_of(MATERIAL_FLOATS) {
+        return Err("material table has the wrong length".into());
+    }
+    Ok(flat
+        .as_chunks::<MATERIAL_FLOATS>()
+        .0
+        .iter()
+        .map(|m| GpuMaterial {
+            color: [m[0], m[1], m[2], 1.0],
+            metallic: m[3],
+            roughness: m[4],
+            clearcoat: m[5],
+            clearcoat_roughness: m[6],
+            sheen: m[7],
+            ..GpuMaterial::default()
+        })
+        .collect())
+}
+
+/// Floats per light in [`lights_from_flat`].
+pub const LIGHT_FLOATS: usize = 12;
+
+/// Rectangular area lights from the loader's flat table: centre, half-extent
+/// `u`, half-extent `v`, emitted radiance (three floats each).
+pub fn lights_from_flat(flat: &[f32]) -> Result<Vec<GpuAreaLight>, String> {
+    if !flat.len().is_multiple_of(LIGHT_FLOATS) {
+        return Err("light table has the wrong length".into());
+    }
+    Ok(flat
+        .as_chunks::<LIGHT_FLOATS>()
+        .0
+        .iter()
+        .map(|l| GpuAreaLight {
+            center: [l[0], l[1], l[2], 0.0],
+            u: [l[3], l[4], l[5], 0.0],
+            v: [l[6], l[7], l[8], 0.0],
+            emission: [l[9], l[10], l[11], 0.0],
+        })
+        .collect())
+}
