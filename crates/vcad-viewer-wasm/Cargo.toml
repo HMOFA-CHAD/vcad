@@ -19,6 +19,19 @@ crate-type = ["cdylib", "rlib"]
 # if a kernel crate turns up in the wasm32 dependency tree.
 kosm-render = { workspace = true, features = ["gpu"] }
 bytemuck = { workspace = true }
+# `studio-stills` only (the `stills` feature): never in the wasm bundle.
+serde_json = { workspace = true, optional = true }
+flate2 = { version = "1", optional = true }
+png = { version = "0.18", optional = true }
+pollster = { workspace = true, optional = true }
+
+[features]
+# The native stills renderer, `src/bin/studio-stills.rs`.
+stills = ["dep:serde_json", "dep:flate2", "dep:png", "dep:pollster"]
+
+[[bin]]
+name = "studio-stills"
+required-features = ["stills"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

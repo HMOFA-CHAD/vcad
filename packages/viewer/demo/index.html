@@ -56,6 +56,8 @@
       colorway: params.get('colorway') ?? undefined,
       tool: params.get('tool') ?? undefined,
       grab: !params.has('nograb'),
+      studio: params.get('studio') ?? undefined,
+      studioExposure: params.has('exposure') ? Number(params.get('exposure')) : undefined,
     });
     window.viewer = viewer; // for poking at from the console
     say(`createViewer resolved after ${(performance.now() - t0).toFixed(0)} ms`);

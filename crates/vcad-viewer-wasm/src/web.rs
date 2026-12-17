@@ -18,6 +18,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::rig::{Rig, NODES_SLAB, TRIANGLES_SLAB};
 use crate::scene::{self, SlabScene};
+use crate::studio::{Studio, Theme};
 
 thread_local! {
     /// The tracer, built once: its WGSL is ~3k lines and every canvas on the
@@ -110,17 +111,23 @@ struct Target {
 /// one-sample grain averages out over about `1 / alpha` frames. Display
 /// space, no guides: cheap, and inside a browser's binding limits.
 const TAA_WGSL: &str = r#"
-struct P { alpha: f32, gamma: f32, reset: u32, pad: u32 }
+struct P { alpha: f32, gamma: f32, reset: u32, pad: u32, bg: vec4<f32> }
 @group(0) @binding(0) var cur: texture_2d<f32>;
 @group(0) @binding(1) var prev: texture_2d<f32>;
 @group(0) @binding(2) var out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var<uniform> p: P;
+// The traced frame as it will be seen: straight colour laid over the page
+// when the studio look is on (`bg.w` = 1), as it is otherwise.
+fn over(t: vec4<f32>) -> vec3<f32> {
+    if p.bg.w > 0.5 { return t.rgb * t.a + p.bg.rgb * (1.0 - t.a); }
+    return t.rgb;
+}
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(cur);
     if id.x >= size.x || id.y >= size.y { return; }
     let q = vec2<i32>(id.xy);
-    let c = textureLoad(cur, q, 0).rgb;
+    let c = over(textureLoad(cur, q, 0));
     if p.reset != 0u {
         textureStore(out, q, vec4<f32>(c, 1.0));
         return;
@@ -130,7 +137,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let s = clamp(q + vec2<i32>(dx, dy), vec2<i32>(0), vec2<i32>(size) - 1);
-            let v = textureLoad(cur, s, 0).rgb;
+            let v = over(textureLoad(cur, s, 0));
             m1 += v;
             m2 += v * v;
         }
@@ -169,11 +176,20 @@ pub struct Renderer {
     motion: bool,
     /// Passes traced in motion mode: each gets its own RNG seed.
     motion_passes: u32,
+    /// The page colour the blit lays the frame over (`.w` 1 = studio look on).
+    blit_bg: wgpu::Buffer,
+    /// The studio look, when it is on (see [`crate::studio`]).
+    studio: Option<Studio>,
+    /// The camera azimuth the rig was last placed for.
+    studio_azimuth: f32,
 }
 
 const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
+// The page colour in .rgb; .w = 1 lays the frame's straight colour over it
+// by its coverage (the studio look), 0 shows the frame as it is.
+@group(0) @binding(2) var<uniform> bg: vec4<f32>;
 struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -183,7 +199,9 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
     return o;
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSampleLevel(src, smp, v.uv, 0.0).rgb, 1.0);
+    let t = textureSampleLevel(src, smp, v.uv, 0.0);
+    if bg.w > 0.5 { return vec4<f32>(t.rgb * t.a + bg.rgb * (1.0 - t.a), 1.0); }
+    return vec4<f32>(t.rgb, 1.0);
 }
 "#;
 
@@ -232,6 +250,16 @@ impl Renderer {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -324,9 +352,15 @@ impl Renderer {
             compilation_options: Default::default(),
             cache: None,
         });
+        let blit_bg = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewer blit bg"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let taa_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer taa"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -335,6 +369,9 @@ impl Renderer {
             taa,
             taa_layout,
             taa_params,
+            blit_bg,
+            studio: None,
+            studio_azimuth: f32::NAN,
             taa_latest: None,
             motion: false,
             motion_passes: 0,
@@ -538,6 +575,45 @@ impl Renderer {
         self.look.env_intensity = intensity;
     }
 
+    /// The studio look (see [`crate::studio`]): `theme` 1 dark, 2 light, 0
+    /// off. The rig is aimed at `(cx, cy, cz)` and sized by `diagonal`, the
+    /// product's bounding-box diagonal in scene units (`units_per_metre` of
+    /// them to a metre); `exposure` scales every panel. Off goes back to the
+    /// scene's own look ([`Renderer::set_look`]) and lights on the next
+    /// [`Renderer::load_scene`].
+    #[wasm_bindgen(js_name = setStudio)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_studio(
+        &mut self,
+        theme: u32,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        diagonal: f32,
+        units_per_metre: f32,
+        exposure: f32,
+    ) {
+        self.studio = Theme::from_index(theme).map(|theme| Studio {
+            theme,
+            center: [cx, cy, cz],
+            diagonal,
+            units_per_metre,
+            exposure,
+        });
+        self.studio_azimuth = f32::NAN;
+        let bg = match self.studio {
+            Some(st) => {
+                let c = st.theme.page();
+                [c[0], c[1], c[2], 1.0]
+            }
+            None => [0.0; 4],
+        };
+        if let Ok(ctx) = GpuContext::require() {
+            ctx.queue
+                .write_buffer(&self.blit_bg, 0, bytemuck::cast_slice(&bg));
+        }
+    }
+
     /// Trace one pass and put the running average on the canvas.
     ///
     /// `frame` is 1-based: 1 starts a fresh average (call it after anything
@@ -593,6 +669,15 @@ impl Renderer {
             state.env_horizon = [horizon[0], horizon[1], horizon[2], 0.0];
             state.env_ground = [ground[0], ground[1], ground[2], 0.0];
         }
+        if let Some(st) = self.studio {
+            // The rig turns with the camera: re-place it when the camera has.
+            let az = (self.eye[1] - st.center[1]).atan2(self.eye[0] - st.center[0]);
+            if (az - self.studio_azimuth).abs() > 1e-5 || self.studio_azimuth.is_nan() {
+                res.set_lights(ctx, &st.lights(az));
+                self.studio_azimuth = az;
+            }
+            st.apply(&mut state);
+        }
         let (w, h) = target.size;
         let camera = GpuCamera::new(self.eye, self.look_at, [0.0, 0.0, 1.0], self.fov, w, h);
         pipeline.render_resident_into(ctx, res, &camera, state, &target.view);
@@ -603,11 +688,22 @@ impl Renderer {
         let mut shown = &target.bind_group;
         if present && self.motion {
             let k = self.taa_latest.unwrap_or(0);
-            let params: [u32; 4] = [
+            let bg = match self.studio {
+                Some(st) => {
+                    let c = st.theme.page();
+                    [c[0], c[1], c[2], 1.0]
+                }
+                None => [0.0; 4],
+            };
+            let params: [u32; 8] = [
                 0.2f32.to_bits(),
                 1.0f32.to_bits(),
                 self.taa_latest.is_none() as u32,
                 0,
+                bg[0].to_bits(),
+                bg[1].to_bits(),
+                bg[2].to_bits(),
+                bg[3].to_bits(),
             ];
             ctx.queue
                 .write_buffer(&self.taa_params, 0, bytemuck::cast_slice(&params));
@@ -702,6 +798,10 @@ impl Renderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.blit_bg.as_entire_binding(),
+                },
             ],
         });
         let history: Vec<wgpu::TextureView> = (0..2)
@@ -761,6 +861,10 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.blit_bg.as_entire_binding(),
                     },
                 ],
             })

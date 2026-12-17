@@ -1164,6 +1164,12 @@ fn trace_instanced(origin: vec3<f32>, dir: vec3<f32>) -> RayHit {
     let n = bvh_nodes[0].left_or_first;
     for (var i = 0u; i < n; i++) {
         let rec = bvh_nodes[1u + 2u * i];
+        // A hidden instance's box is inside out. The slab test below orders
+        // each axis's entry and exit, which would read it as a huge box the
+        // right way round, so it is skipped here.
+        if rec.aabb_min.x > rec.aabb_max.x {
+            continue;
+        }
         let tr = intersect_aabb(origin, inv_dir, rec.aabb_min.xyz, rec.aabb_max.xyz);
         if tr.y < 0.0 || tr.x > tr.y || tr.x > best.t {
             continue;

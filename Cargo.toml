@@ -442,9 +442,10 @@ objc = { path = "third_party/objc" }
 # kosm-render ahead of its last crates.io release (0.2.0): textured materials
 # (procedural wood, fabric, triplanar images; ecto/kosm#32) and
 # `ResidentScene::write_geometry`, the partial slab write a posed instanced
-# scene uploads through (muni-works/kosm#43). Pinned by rev so a fresh clone
-# builds; drop this when kosm-render 0.2.x/0.3 is published.
-kosm-render = { git = "https://github.com/ecto/kosm", rev = "044cee6021e4c39cad2384203ae7049321448d04" }
+# scene uploads through (muni-works/kosm#43), and the studio look's shadow
+# catcher, AgX and straight alpha (muni-works/kosm#44). Pinned by rev so a
+# fresh clone builds; drop this when kosm-render 0.2.x/0.3 is published.
+kosm-render = { git = "https://github.com/ecto/kosm", rev = "c45ca044f235e367fbfb026989213ac516fec427" }
 # loon-lang 0.7.0 on crates.io is published from this rev; the patch keeps
 # local checkouts and CI on exactly that source.
 loon-lang = { git = "https://github.com/ecto/loon", rev = "7b78f05e65900dfe21d93e9cc315dd261d099013" }

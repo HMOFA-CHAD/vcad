@@ -2577,7 +2577,7 @@ dependencies = [
 [[package]]
 name = "kosm-render"
 version = "0.2.0"
-source = "git+https://github.com/ecto/kosm?rev=044cee6021e4c39cad2384203ae7049321448d04#044cee6021e4c39cad2384203ae7049321448d04"
+source = "git+https://github.com/ecto/kosm?rev=c45ca044f235e367fbfb026989213ac516fec427#c45ca044f235e367fbfb026989213ac516fec427"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -7449,8 +7449,12 @@ version = "0.11.0"
 dependencies = [
  "bytemuck",
  "console_error_panic_hook",
+ "flate2",
  "js-sys",
  "kosm-render",
+ "png",
+ "pollster",
+ "serde_json",
  "vcad-kernel-math 0.11.0",
  "vcad-kernel-raytrace 0.11.0",
  "vcad-kernel-tessellate 0.11.0",

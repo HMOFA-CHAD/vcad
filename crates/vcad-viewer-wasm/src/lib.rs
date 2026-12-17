@@ -13,6 +13,7 @@
 
 pub mod rig;
 pub mod scene;
+pub mod studio;
 
 #[cfg(target_arch = "wasm32")]
 pub mod web;

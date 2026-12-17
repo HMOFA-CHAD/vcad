@@ -120,6 +120,11 @@ async function fetchScene(url) {
   return { base, manifest };
 }
 
+// The studio look's themes, numbered as the wasm takes them.
+const STUDIO_THEMES = { dark: 1, light: 2 };
+// Set dressing the studio look leaves out: the desk, anything not on the arm and not a tool.
+const isSet = (n) => n.name === 'desk';
+
 // ---------------------------------------------------------------- kinematics
 //
 // The rig on the CPU side too: the wasm poses the instances, this answers
@@ -345,6 +350,9 @@ class Viewer {
 
     // Stage behaviour: a motion loop the arm plays on its own, and a hand that can grab the tool.
     this.grabbable = !!opts.grab;
+    // The studio look: the product on the page colour, rig turning with the camera, shadow-only floor.
+    this.studio = STUDIO_THEMES[opts.studio] ? opts.studio : null;
+    this.studioExposure = opts.studioExposure ?? 1;
     this.kin = null; // Kinematics for the current scene
     this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
     this.hand = null; // { id, plane point, offset } while the tool is held
@@ -498,6 +506,7 @@ class Viewer {
     }
     this.tool = tool;
     this._showTool();
+    this._applyStudio();
     if (!(this.colorway in manifest.colorways)) this.colorway = manifest.defaultColorway ?? ways[0];
     this.renderer.setMaterialBase(ways.indexOf(this.colorway) * perWay);
     this.kin = new Kinematics(manifest);
@@ -534,9 +543,39 @@ class Viewer {
   // bare flange when there is none.
   _showTool() {
     this.scene.manifest.instances.forEach((n, i) => {
-      const on = n.tool === undefined ? true : n.tool === (this.tool ?? null);
+      const on = n.tool === undefined ? !(this.studio && isSet(n)) : n.tool === (this.tool ?? null);
       this.renderer.setVisible(i, on);
     });
+  }
+
+  // The studio rig, sized and centred for this scene: on the product's bbox centre, scaled by its
+  // rest bounds (not its pose, so the lights hold still while the arm moves).
+  _applyStudio() {
+    const m = this.scene.manifest;
+    if (!this.studio) return void this.renderer.setStudio(0, 0, 0, 0, 1, 1000, 1);
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (const n of m.instances) {
+      if (isSet(n) || (n.tool !== undefined && n.tool !== (this.tool ?? null))) continue;
+      if (this.tool && n.name === 'bare') continue; // the bare flange is under the tool
+      for (let k = 0; k < 3; k++) {
+        lo[k] = Math.min(lo[k], n.bounds[0][k]);
+        hi[k] = Math.max(hi[k], n.bounds[1][k]);
+      }
+    }
+    const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+    const perMetre = { mm: 1000, cm: 100, m: 1 }[m.units] ?? 1000;
+    // On the product's centre, as the Blender studio does, not the camera target.
+    const [cx, cy, cz] = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
+    this.renderer.setStudio(STUDIO_THEMES[this.studio], cx, cy, cz, diag, perMetre, this.studioExposure);
+  }
+
+  setStudio(theme) {
+    if (this.dead || !this.scene) return;
+    this.studio = STUDIO_THEMES[theme] ? theme : null;
+    this._showTool();
+    this._applyStudio();
+    this._invalidate();
   }
 
   // ---- the contract
@@ -574,6 +613,7 @@ class Viewer {
     }
     this.tool = id;
     this._showTool();
+    this._applyStudio();
     this._reach();
     this._invalidate();
   }
@@ -1069,6 +1109,7 @@ export async function createViewer(canvas, opts = {}) {
     setView: (az, el) => v.setView(az, el),
     setJoint: (name, degrees) => v.setJoint(name, degrees),
     play: (name) => v.play(name),
+    setStudio: (theme) => v.setStudio(theme),
     toolScreen: () => v.toolScreen(),
     stop: () => v.stop(),
     resize: () => v.resize(),

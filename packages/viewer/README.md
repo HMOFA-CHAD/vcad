@@ -30,10 +30,11 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | | |
 |---|---|
 | `supported(): Promise<boolean>` | True only if WebGPU is there *and* an adapter and a device come up *and* the tracer's pipeline builds on it. The first call on a machine compiles the shader; call it early. |
-| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). Rejects if WebGPU, the device or the scene fails. |
+| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, studio? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). Rejects if WebGPU, the device or the scene fails. |
 | `viewer.setColorway(id)` | One of the scene's `colorways`. |
 | `viewer.setTool(id \| null)` | One of the scene's `tools`, or `null` for the bare flange. The tool's chunk is fetched the first time it is asked for; the arm is not refetched. |
 | `viewer.loadScene(url): Promise<boolean>` | Swap the scene, keep the camera (and the colourway and tool, where the new scene has them). Never rejects: `false` plus a non-fatal `error` event if the scene could not be loaded, and the old one stays up. |
+| `viewer.setStudio('dark' \| 'light' \| null)` | Switch the studio look, or `null` for the scene's own. |
 | `viewer.setView(azimuthDeg, elevationDeg)` | Elevation is clamped to the scene's range. |
 | `viewer.setJoint(name, degrees)` | Clamped to the joint's range in the manifest. `name` is the joint's full name (`J2_sho_pitch`) or its prefix (`J2`). |
 | `viewer.play(name = 'showcase'): boolean` | Start a motion loop: the arm eases between poses (offsets from the baked pose, pulled back until the tool stays in frame) and holds each for about 3 s, long enough to settle sharp. `false` under `prefers-reduced-motion`. Pauses while the tool is held, for 3 s after it is let go, while the tab is hidden and while the canvas is offscreen. |
@@ -67,6 +68,14 @@ Behaviour worth knowing:
   softly toward the baked pose so the arm stays natural. It is clamped to the
   joint ranges and kept above the desk. A touch that starts on the tool does
   not scroll the page; one that starts elsewhere still does.
+- **The studio look** is the shop's product-photo look, the same one
+  `studio-stills` renders: the product on the page colour (`#0b0907` dark,
+  `#f3eee4` light, exactly, at every pixel the product and its shadow leave
+  alone), lit by a key, a top light, a muni-orange rim and a cool rim that
+  turn with the camera, a dim room fill in the page colour, AgX, and a floor
+  that is only its shadow, fading out round the base. The desk is hidden.
+  The rig is sized from the product's rest bounds, so it holds still while
+  the arm moves. Defined once in `crates/vcad-viewer-wasm/src/studio.rs`.
 - **After `createViewer` resolves nothing throws.** `setTool`, `loadScene`,
   and the rest report problems as `error` events. The event's payload is an
   `Error` with a boolean `fatal`: `true` means the device is gone and the
@@ -153,6 +162,26 @@ uv run -q --with numpy --with scipy --with trimesh --with manifold3d \
 `LYMB_TOOL_DIR` point it at the rose checkouts (the defaults are the worktrees
 it was written against); the commits it read are recorded in `scene.json`
 under `source`.
+
+## Stills
+
+`studio-stills` renders the shop's product images from the same scene, rig
+and tone, natively (Metal/Vulkan via wgpu), so the stills and the live
+viewer are one look:
+
+```bash
+cargo run --release -p vcad-viewer-wasm --features stills --bin studio-stills -- \
+  <scene dir> <out dir> --tool knub --shots hero,front,side,top,detail \
+  --themes dark,light --samples 256 --width 1800
+```
+
+Per shot and theme: `<shot>-<theme>.png` (16-bit, already over the page
+colour) and `<shot>-<theme>.webp` (q88, through `cwebp`). Cameras follow the
+shop's rules (angles from the base yaw, 36 mm sensor, 6:5, the product
+filling 84 % of the limiting side; `detail` fits the tool end).
+`--match viewer` uses the scene's viewer camera instead, for side-by-sides.
+Not yet carried over from the Blender studio: the 0.6 mm edge bevel and
+the roughness noise.
 
 ## Demo
 
