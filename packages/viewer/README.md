@@ -47,7 +47,9 @@ Behaviour worth knowing:
   Once nothing has changed for 140 ms it accumulates 64 samples at a larger
   size (picked from the measured cost so the settle takes a few seconds at
   most, capped at 0.7 MP and stretched onto the canvas), emits `settled`, and schedules nothing more until
-  the next change. Nothing ever moves on its own, so `prefers-reduced-motion`
+  the next change. A change made from outside (a tool, a colour) puts four
+  samples into the first frame it shows; a stream of them (a joint on a
+  slider) is treated like a drag. Nothing ever moves on its own, so `prefers-reduced-motion`
   needs no special case.
 - **After `createViewer` resolves nothing throws.** `setTool`, `loadScene`,
   and the rest report problems as `error` events. The event's payload is an

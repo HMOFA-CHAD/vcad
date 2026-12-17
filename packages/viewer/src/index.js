@@ -18,9 +18,10 @@ const SETTLE_SAMPLES = 64;
 const SETTLE_DELAY_MS = 140;
 // Full-resolution passes traced before the first one is shown: the draft
 // stays on screen rather than flashing to a 1-sample image.
-const SETTLE_HIDDEN_PASSES = 3;
+const SETTLE_HIDDEN_PASSES = 12;
 // While the pointer is held still, the draft keeps accumulating up to this.
 const DRAFT_SAMPLES = 12;
+const DRAFT_BURST = 4; // samples in a draft frame when no pointer is down
 // What a draft pass should cost, and what settling should cost in all.
 const DRAFT_BUDGET_MS = 26;
 const SETTLE_BUDGET_MS = 3000;
@@ -519,6 +520,8 @@ class Viewer {
 
   _invalidate() {
     this.changed = true;
+    // Changes arriving in a stream (a joint on a slider) are treated like a drag.
+    this.stream = performance.now() - this.lastChange < 300;
     this.lastChange = performance.now();
     this._kick();
   }
@@ -571,9 +574,15 @@ class Viewer {
       if (this.frame === 0) this._setRenderSize(this._draftSize());
       this._applyCamera();
       const t0 = performance.now();
-      await this.renderer.render(++this.frame, true);
+      // Under the pointer one sample a frame keeps the picture moving. A change
+      // made from outside (a tool, a colour, a joint) has no such hurry: a few
+      // samples go into the first frame it shows, so it is not a burst of noise.
+      const n = this.pointer || this.stream ? 1 : Math.min(DRAFT_BURST, DRAFT_SAMPLES - this.frame);
+      let last;
+      for (let i = 0; i < n; i++) last = this.renderer.render(++this.frame, i === n - 1);
+      await last;
       if (this.dead) return false;
-      const ms = performance.now() - t0;
+      const ms = (performance.now() - t0) / n;
       // The first pass a device ever runs pays for pipeline warm-up: it says
       // nothing about the steady cost, so it is not measured.
       if (this.passes++ > 0) {

@@ -48,7 +48,7 @@ ARMS = {
 POSE = 'ready'
 # Desk slab, mm, top at z = 0 (the pedestal's foot stands on it): render_v10.scene_desk2's.
 DESK = ((-330.0, -420.0, -30.0), (570.0, 420.0, 0.0))
-DESK_MATERIAL = ('desk', [0.80, 0.79, 0.76, 0.0, 0.62])     # render_v10.DESK_MATS
+DESK_MATERIAL = ('desk', [0.032, 0.03, 0.028, 0.0, 0.5])     # a dark stage (the stills' desk is 0.80 0.79 0.76, 0.62)
 GRYP_OPEN = 60.0                           # mm between the fingertips
 GRYP_SEAT = -(90.0 + 3.175 + 5.0) - 6.0    # gen_gryp's BH + T + CHUK_T, onto gen_chuk's interface plane (-T_AD)
 GRID = 128.0                               # positions snap to 1/128 mm
@@ -57,14 +57,16 @@ CREASE_DEG = 38.0                          # corners sharper than this stay shar
 # ready-pose bounds (with the gryp on) from far enough to leave room round it on a 6:5 canvas.
 CAMERA = dict(target=[150.0, -40.0, 185.0], distance=1180.0, fov=34.0, aspect=1.2,
               azimuth=-35.0, elevation=20.0, elevationRange=[4.0, 70.0])
-# A soft studio: one big box overhead, a fill from behind the arm's far side (where no flat cap mirrors it at
+# A dark stage: one big box overhead, a rim from behind the arm's far side (where no flat cap mirrors it at
 # the camera). Radiance is linear; the rectangles are {center, u, v} half-extents in mm, lit side u x v.
 LOOK = dict(
-    theme=1, background=1, ground=False, maxDepth=6, fireflyClamp=12.0,
-    environment=dict(zenith=[0.34, 0.35, 0.37], horizon=[0.62, 0.62, 0.63], ground=[0.30, 0.30, 0.31], intensity=1.0),
+    theme=0, background=1, ground=False, maxDepth=6, fireflyClamp=12.0,
+    environment=dict(zenith=[0.008, 0.008, 0.009], horizon=[0.035, 0.034, 0.032], ground=[0.012, 0.012, 0.011], intensity=1.0),
     lights=[
-        dict(center=[-100.0, -250.0, 1500.0], u=[650.0, 0.0, 0.0], v=[0.0, -650.0, 0.0], emission=[4.2, 4.1, 4.0]),
-        dict(center=[900.0, 1100.0, 800.0], u=[-400.0, 330.0, 0.0], v=[0.0, 0.0, 350.0], emission=[1.6, 1.65, 1.7]),
+        dict(center=[-100.0, -250.0, 1500.0], u=[650.0, 0.0, 0.0], v=[0.0, -650.0, 0.0], emission=[6.0, 5.85, 5.7]),
+        dict(center=[900.0, 1100.0, 800.0], u=[-400.0, 330.0, 0.0], v=[0.0, 0.0, 350.0], emission=[3.2, 3.3, 3.4]),
+        # a cooler kicker from behind-left: it draws the black arm's far edge out of the dark backdrop
+        dict(center=[-700.0, 900.0, 700.0], u=[259.0, 234.5, 0.0], v=[76.5, -84.3, 279.9], emission=[2.4, 2.5, 2.7]),
     ],
 )
 
