@@ -116,11 +116,14 @@ const RIG: [Panel; 4] = [
 
 /// Radiance per Blender watt per square metre of panel, times `pi`: a Cycles
 /// area light of `P` watts and area `A` emits `P / (pi A)`. Taken as is, with
-/// no fitting: against `studio.py --match viewer`'s single-AgX PNG master the
-/// Lymb Pro hero matches face for face (rim side 156 vs 156, sphere 180 vs
-/// 174, end caps 120 vs 128 of 255) once the catcher floor bounces as
-/// Cycles' does. (The shop's earlier WebPs were AgX'd twice; a darker grade
-/// than this is [`Studio::exposure`], not the rig.)
+/// no fitting. Against `studio.py --match viewer`'s single-AgX PNG master the
+/// Lymb Pro hero lands within a few levels on most faces (rim side 156 vs
+/// 156, sphere 180 vs 174, upper end caps 124 vs 128 of 255) once the
+/// catcher floor bounces as Cycles' does; a few local patches still differ
+/// by about 25 levels (the lower cap darker, the base's key side brighter),
+/// independent of the firefly clamp. The shop's earlier WebPs were AgX'd
+/// twice, which no single exposure reproduces: it changed the key-to-rim
+/// balance, not just the level.
 pub const RADIANCE_PER_WATT: f32 = 1.0;
 
 /// The studio set for one product: its theme, where the rig is centred and

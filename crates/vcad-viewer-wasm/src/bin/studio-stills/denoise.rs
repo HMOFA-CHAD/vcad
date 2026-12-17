@@ -11,6 +11,19 @@ use std::path::PathBuf;
 
 use kosm_render::pathtrace::{denoise as atrous, Film, PathTraceOptions};
 
+/// Which denoiser to run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// OIDN when a copy is found, else à-trous.
+    Auto,
+    /// OIDN or fail.
+    Oidn,
+    /// kosm's à-trous, even with OIDN installed.
+    Atrous,
+    /// No denoising.
+    Off,
+}
+
 /// What the pass ended up using, for the log line.
 pub enum Used {
     Oidn(PathBuf),
@@ -30,13 +43,23 @@ pub struct Frame<'a> {
     pub depth: &'a [f32],
     /// Per-pixel variance of the mean's luminance, for the à-trous fallback.
     pub variance: &'a [f32],
+    /// The same for coverage.
+    pub alpha_variance: &'a [f32],
 }
 
 /// Denoise the colour and the coverage in place.
-pub fn run(mut f: Frame<'_>) -> Used {
-    if let Some(path) = oidn_path() {
+pub fn run(mode: Mode, mut f: Frame<'_>) -> Result<Used, String> {
+    let path = match mode {
+        Mode::Auto | Mode::Oidn => oidn_path(),
+        _ => None,
+    };
+    if mode == Mode::Oidn && path.is_none() {
+        return Err("--denoise oidn: no OIDN found (set VCAD_OIDN)".into());
+    }
+    if let Some(path) = path {
         match oidn(&path, &mut f) {
-            Ok(()) => return Used::Oidn(path),
+            Ok(()) => return Ok(Used::Oidn(path)),
+            Err(e) if mode == Mode::Oidn => return Err(format!("OIDN: {e}")),
             Err(e) => eprintln!(
                 "studio-stills: OIDN at {} failed ({e}); using à-trous",
                 path.display()
@@ -61,11 +84,21 @@ pub fn run(mut f: Frame<'_>) -> Used {
     f.rgb.copy_from_slice(&film.rgb);
     film.rgb = (0..n).flat_map(|i| [f.alpha[i]; 3]).collect();
     film.albedo = vec![1.0; n * 3];
+    film.variance = f.alpha_variance.to_vec();
+    // The catcher's shadow is ground the camera ray "missed" (depth 0), which
+    // à-trous would pass through untouched; for coverage, every pixel is
+    // surface, the ground facing up.
+    for i in 0..n {
+        if film.depth[i] <= 0.0 {
+            film.depth[i] = 1.0;
+            film.normal[i * 3..i * 3 + 3].copy_from_slice(&[0.0, 0.0, 1.0]);
+        }
+    }
     atrous(&mut film, &opts);
     for i in 0..n {
         f.alpha[i] = film.rgb[i * 3].clamp(0.0, 1.0);
     }
-    Used::Atrous
+    Ok(Used::Atrous)
 }
 
 fn oidn_path() -> Option<PathBuf> {

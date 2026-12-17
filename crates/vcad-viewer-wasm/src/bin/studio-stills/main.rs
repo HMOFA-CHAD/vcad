@@ -14,8 +14,9 @@
 //! product's heading (the base yaw), a 36 mm-wide sensor, 6:5, and the
 //! product filling 84 % of the limiting side. `--match viewer` uses the
 //! scene's own viewer camera instead, for side-by-sides with the live page.
-//! The mean is denoised (OIDN when a copy is installed, kosm's à-trous
-//! otherwise; `--denoise off` keeps the raw mean).
+//! The mean is denoised: `--denoise auto` (the default) uses OIDN when a copy
+//! is installed and kosm's à-trous otherwise; `oidn` and `atrous` insist on
+//! one; `off` keeps the raw mean, the machine-independent choice for tests.
 
 mod denoise;
 
@@ -79,7 +80,7 @@ struct Args {
     samples: u32,
     width: u32,
     match_viewer: bool,
-    denoise: bool,
+    denoise: denoise::Mode,
 }
 
 fn args() -> Result<Args, String> {
@@ -95,7 +96,7 @@ fn args() -> Result<Args, String> {
         samples: 256,
         width: 1800,
         match_viewer: false,
-        denoise: true,
+        denoise: denoise::Mode::Auto,
     };
     let list = |s: String| s.split(',').map(str::to_owned).collect::<Vec<_>>();
     while let Some(k) = it.next() {
@@ -108,7 +109,15 @@ fn args() -> Result<Args, String> {
             "--samples" => a.samples = val()?.parse().map_err(|e| format!("--samples: {e}"))?,
             "--width" => a.width = val()?.parse().map_err(|e| format!("--width: {e}"))?,
             "--match" => a.match_viewer = val()? == "viewer",
-            "--denoise" => a.denoise = val()? != "off",
+            "--denoise" => {
+                a.denoise = match val()?.as_str() {
+                    "auto" => denoise::Mode::Auto,
+                    "oidn" => denoise::Mode::Oidn,
+                    "atrous" => denoise::Mode::Atrous,
+                    "off" => denoise::Mode::Off,
+                    m => return Err(format!("--denoise {m:?}: auto, oidn, atrous or off")),
+                }
+            }
             _ if k.starts_with("--") => return Err(format!("unknown option {k}")),
             _ => pos.push(PathBuf::from(k)),
         }
@@ -519,6 +528,7 @@ fn run() -> Result<(), String> {
             let (mut rgb, mut alpha) = (vec![0f64; n * 3], vec![0f64; n]);
             let (mut albedo, mut normal) = (vec![0f64; n * 3], vec![0f64; n * 3]);
             let (mut depth, mut lum2) = (vec![0f64; n], vec![0f64; n]);
+            let mut alpha2 = vec![0f64; n];
             for s in 1..=a.samples {
                 let mut state = GpuRenderState::new(s);
                 state.enable_edges = 0;
@@ -546,13 +556,14 @@ fn run() -> Result<(), String> {
                     let c = &film.rgb[i * 3..i * 3 + 3];
                     let l = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) as f64;
                     lum2[i] += l * l;
+                    alpha2[i] += (film.alpha[i] as f64).powi(2);
                 }
             }
             let k = 1.0 / a.samples as f64;
             let mean = |v: &[f64]| v.iter().map(|x| (x * k) as f32).collect::<Vec<f32>>();
             let mut rgb = mean(&rgb);
             let mut alpha = mean(&alpha);
-            if a.denoise {
+            if a.denoise != denoise::Mode::Off {
                 let (albedo, depth) = (mean(&albedo), mean(&depth));
                 // Unit normals from the summed ones; zero where nothing was hit.
                 let normal: Vec<f32> = normal
@@ -573,16 +584,26 @@ fn run() -> Result<(), String> {
                         ((lum2[i] * k - m * m).max(0.0) * k) as f32
                     })
                     .collect();
-                let used = denoise::run(denoise::Frame {
-                    w: shot.width as usize,
-                    h: shot.height as usize,
-                    rgb: &mut rgb,
-                    alpha: &mut alpha,
-                    albedo: &albedo,
-                    normal: &normal,
-                    depth: &depth,
-                    variance: &variance,
-                });
+                let alpha_variance: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let m = alpha[i] as f64;
+                        ((alpha2[i] * k - m * m).max(0.0) * k) as f32
+                    })
+                    .collect();
+                let used = denoise::run(
+                    a.denoise,
+                    denoise::Frame {
+                        w: shot.width as usize,
+                        h: shot.height as usize,
+                        rgb: &mut rgb,
+                        alpha: &mut alpha,
+                        albedo: &albedo,
+                        normal: &normal,
+                        depth: &depth,
+                        variance: &variance,
+                        alpha_variance: &alpha_variance,
+                    },
+                )?;
                 match used {
                     denoise::Used::Oidn(p) => println!("denoised: OIDN ({})", p.display()),
                     denoise::Used::Atrous => println!("denoised: à-trous"),
