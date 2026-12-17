@@ -197,6 +197,22 @@ default) uses Intel Open Image Denoise when a copy is installed (`$VCAD_OIDN`,
 Homebrew's, or Blender's) and kosm's à-trous otherwise; `oidn`, `atrous` and
 `off` choose. With OIDN, 16 samples are close to Blender's 128.
 
+Look regression: `--check <dir>` compares each still with the approved one
+of the same name in `<dir>` (the PNGs an approved run wrote) and exits 1 if
+the look moved: both box-filtered to a 48-cell grid, compared in CIELAB,
+failing past a mean ΔE of 2 or a 99th-percentile cell of 8 (`--max-de
+2,8`). Run it at 16 spp or more with `--denoise off`, so it does not depend
+on which denoiser a machine has:
+
+```bash
+cargo run --release -p vcad-viewer-wasm --features stills --bin studio-stills -- \
+  <scene dir> /tmp/look --tool knub --shots hero,side,detail \
+  --samples 16 --width 600 --denoise off --check <approved dir>
+```
+
+It needs a GPU, so CI does not run it (hosted runners have none); run it
+before merging a change to the tracer, the rig or the tone.
+
 ## Demo
 
 ```bash

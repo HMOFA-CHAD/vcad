@@ -9,7 +9,8 @@
 //!
 //! Per shot and theme it writes `<shot>-<theme>.png`, a 16-bit master already
 //! laid over the page colour, and `<shot>-<theme>.webp` (quality 88, through
-//! `cwebp`). The camera rules are muni-shop's
+//! `cwebp`). `--check <dir>` compares each with the approved still of the
+//! same name (see `look`) and exits 1 if the look moved. The camera rules are muni-shop's
 //! (`docs/plans/2026-12-17-product-images-design.md`): angles from the
 //! product's heading (the base yaw), a 36 mm-wide sensor, 6:5, and the
 //! product filling 84 % of the limiting side. `--match viewer` uses the
@@ -19,6 +20,7 @@
 //! one; `off` keeps the raw mean, the machine-independent choice for tests.
 
 mod denoise;
+mod look;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -81,6 +83,9 @@ struct Args {
     width: u32,
     match_viewer: bool,
     denoise: denoise::Mode,
+    /// Approved stills to check each render against (`--check`).
+    check: Option<PathBuf>,
+    limits: look::Limits,
 }
 
 fn args() -> Result<Args, String> {
@@ -97,6 +102,11 @@ fn args() -> Result<Args, String> {
         width: 1800,
         match_viewer: false,
         denoise: denoise::Mode::Auto,
+        check: None,
+        limits: look::Limits {
+            mean: 2.0,
+            p99: 8.0,
+        },
     };
     let list = |s: String| s.split(',').map(str::to_owned).collect::<Vec<_>>();
     while let Some(k) = it.next() {
@@ -117,6 +127,15 @@ fn args() -> Result<Args, String> {
                     "off" => denoise::Mode::Off,
                     m => return Err(format!("--denoise {m:?}: auto, oidn, atrous or off")),
                 }
+            }
+            "--check" => a.check = Some(PathBuf::from(val()?)),
+            "--max-de" => {
+                let v = val()?;
+                let (m, p) = v.split_once(',').ok_or("--max-de <mean>,<p99>")?;
+                a.limits = look::Limits {
+                    mean: m.parse().map_err(|e| format!("--max-de: {e}"))?,
+                    p99: p.parse().map_err(|e| format!("--max-de: {e}"))?,
+                };
             }
             _ if k.starts_with("--") => return Err(format!("unknown option {k}")),
             _ => pos.push(PathBuf::from(k)),
@@ -484,6 +503,7 @@ fn run() -> Result<(), String> {
         _ => 1000.0,
     };
 
+    let mut failed = false;
     for name in &a.shots {
         let &(_, az, el, lens, tool_fit) = SHOTS
             .iter()
@@ -649,7 +669,32 @@ fn run() -> Result<(), String> {
                 "RENDERED {name} {theme_name} {}x{} {} spp",
                 shot.width, shot.height, a.samples
             );
+            if let Some(dir) = &a.check {
+                let approved = dir.join(format!("{name}-{theme_name}.png"));
+                let v = look::compare(
+                    &px8,
+                    shot.width as usize,
+                    shot.height as usize,
+                    &approved,
+                    a.limits,
+                )?;
+                println!(
+                    "{} {name} {theme_name}: mean dE {:.2} (max {}), p99 {:.2} (max {})",
+                    if v.pass { "LOOK OK" } else { "LOOK CHANGED" },
+                    v.mean,
+                    a.limits.mean,
+                    v.p99,
+                    a.limits.p99
+                );
+                failed |= !v.pass;
+            }
         }
+    }
+    if failed {
+        return Err(
+            "the look changed (see LOOK CHANGED above); if it is meant to, approve the new stills"
+                .into(),
+        );
     }
     Ok(())
 }
