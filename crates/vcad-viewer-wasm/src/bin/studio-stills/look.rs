@@ -7,9 +7,13 @@
 //! against a 256-spp approved one) and compared in CIELAB (ΔE*76). A still
 //! fails when the mean ΔE or the 99th percentile cell passes its limit.
 //!
-//! The defaults (mean 2, p99 8) hold for 16 spp and more with `--denoise
-//! off` (measured: mean ≤ 0.94, p99 ≤ 4.8 against 256 spp OIDN on the Lymb
-//! hero, side and detail shots); 4 spp fails on noise alone.
+//! The defaults (mean 0.6, p99 2.5) are for 64 spp with `--denoise off`,
+//! measured on the Lymb hero, side and detail shots, both themes, against
+//! 256 spp OIDN on one Mac: an unchanged look reads mean ≤ 0.41, p99 ≤ 2.11;
+//! every light ×0.9 reads p99 ≥ 2.60 on every shot, so a 10 % light change
+//! fails. The margin is thin: on another GPU, check an unchanged render
+//! first and retune with `--max-de`. At 16 spp the noise (p99 up to 4.8)
+//! hides a 10 % change.
 
 use std::path::Path;
 

@@ -346,21 +346,35 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
     let t = textureSampleLevel(src, smp, v.uv, 0.0);
-    var y = t.rgb;
-    var cov = 1.0;
-    if b.bg.w > 0.5 {
-        cov = t.a;
-        if b.hdr.z < 0.5 { y = t.rgb * t.a + b.bg.rgb * (1.0 - t.a); }
+    let hdr = b.hdr.y > 0.5;
+    if b.bg.w < 0.5 {
+        if hdr { return vec4<f32>(encode(lift(decode(t.rgb))), 1.0); }
+        return vec4<f32>(t.rgb, 1.0);
     }
-    if b.hdr.y < 0.5 { return vec4<f32>(y, 1.0); }
-    // An HDR canvas: the same picture, with what the tone curve pressed
-    // against white (the speculars) lifted into the display's headroom, in
-    // linear light. Only where the product covers the pixel: the page stays
-    // put.
-    var l = decode(y);
+    let a = t.a;
+    let page = b.bg.rgb * (1.0 - a);
+    if !hdr {
+        if b.hdr.z > 0.5 { return vec4<f32>(t.rgb, 1.0); }
+        return vec4<f32>(t.rgb * a + page, 1.0);
+    }
+    // An HDR canvas lifts only the product's own colour, then lays it over
+    // the page as before, so neither the page nor an edge blended with it
+    // (bright on the light theme) is pushed past white. The motion blend
+    // stores colour already over the page: take the page back out.
+    var p = t.rgb;
+    if b.hdr.z > 0.5 { p = (t.rgb - page) / max(a, 1e-3); }
+    p = clamp(p, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lifted = encode(lift(decode(p)));
+    // Thin coverage makes the recovered colour noisy: lift it only where the
+    // product mostly covers the pixel.
+    let q = mix(p, lifted, smoothstep(0.5, 1.0, a));
+    return vec4<f32>(q * a + page, 1.0);
+}
+// What the tone curve pressed against white (the speculars), lifted into
+// the display's headroom, in linear light.
+fn lift(l: vec3<f32>) -> vec3<f32> {
     let k = smoothstep(0.6, 1.0, max(l.r, max(l.g, l.b)));
-    l = l * (1.0 + (b.hdr.x - 1.0) * k * k * cov);
-    return vec4<f32>(encode(l), 1.0);
+    return l * (1.0 + (b.hdr.x - 1.0) * k * k);
 }
 "#;
 

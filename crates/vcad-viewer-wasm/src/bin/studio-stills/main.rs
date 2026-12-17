@@ -104,8 +104,8 @@ fn args() -> Result<Args, String> {
         denoise: denoise::Mode::Auto,
         check: None,
         limits: look::Limits {
-            mean: 2.0,
-            p99: 8.0,
+            mean: 0.6,
+            p99: 2.5,
         },
     };
     let list = |s: String| s.split(',').map(str::to_owned).collect::<Vec<_>>();

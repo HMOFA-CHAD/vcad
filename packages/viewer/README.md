@@ -200,14 +200,18 @@ Homebrew's, or Blender's) and kosm's à-trous otherwise; `oidn`, `atrous` and
 Look regression: `--check <dir>` compares each still with the approved one
 of the same name in `<dir>` (the PNGs an approved run wrote) and exits 1 if
 the look moved: both box-filtered to a 48-cell grid, compared in CIELAB,
-failing past a mean ΔE of 2 or a 99th-percentile cell of 8 (`--max-de
-2,8`). Run it at 16 spp or more with `--denoise off`, so it does not depend
-on which denoiser a machine has:
+failing past a mean ΔE of 0.6 or a 99th-percentile cell of 2.5 (`--max-de
+0.6,2.5`). Run it at 64 spp with `--denoise off`, so it does not depend on
+which denoiser a machine has. Measured on one Mac, it passes an unchanged
+look (p99 ≤ 2.11) and fails every shot with all lights ×0.9 (p99 ≥ 2.60);
+the margin is thin, so on another GPU check an unchanged render first.
+Approved stills must be RGB over the page (as `studio-stills` writes them),
+not transparent:
 
 ```bash
 cargo run --release -p vcad-viewer-wasm --features stills --bin studio-stills -- \
   <scene dir> /tmp/look --tool knub --shots hero,side,detail \
-  --samples 16 --width 600 --denoise off --check <approved dir>
+  --samples 64 --width 600 --denoise off --check <approved dir>
 ```
 
 It needs a GPU, so CI does not run it (hosted runners have none); run it
@@ -222,6 +226,7 @@ node packages/viewer/scripts/serve.mjs       # http://localhost:4178/demo/
 ```
 
 Demo flags: `?play` runs the motion loop, `?nograb` turns grabbing off,
+`?sdr` keeps an 8-bit canvas on an HDR display,
 `?sweep` swings three joints forever (to judge a moving picture).
 
 `scenes/` is not checked in. WebGPU needs a secure context: `localhost` is
