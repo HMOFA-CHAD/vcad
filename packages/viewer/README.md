@@ -30,7 +30,7 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | | |
 |---|---|
 | `supported(): Promise<boolean>` | True only if WebGPU is there *and* an adapter and a device come up *and* the tracer's pipeline builds on it. The first call on a machine compiles the shader; call it early. |
-| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, studio? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). Rejects if WebGPU, the device or the scene fails. |
+| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, studio? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). Rejects if WebGPU, the device or the scene fails. |
 | `viewer.setColorway(id)` | One of the scene's `colorways`. |
 | `viewer.setTool(id \| null)` | One of the scene's `tools`, or `null` for the bare flange. The tool's chunk is fetched the first time it is asked for; the arm is not refetched. |
 | `viewer.loadScene(url): Promise<boolean>` | Swap the scene, keep the camera (and the colourway and tool, where the new scene has them). Never rejects: `false` plus a non-fatal `error` event if the scene could not be loaded, and the old one stays up. |
@@ -73,9 +73,21 @@ Behaviour worth knowing:
   `#f3eee4` light, exactly, at every pixel the product and its shadow leave
   alone), lit by a key, a top light, a muni-orange rim and a cool rim that
   turn with the camera, a dim room fill in the page colour, AgX, and a floor
-  that is only its shadow, fading out round the base. The desk is hidden.
+  that is only its shadow, fading out round the base (which still bounces
+  light back up, as Cycles' catcher does). Sharp CAD edges are shaded as if
+  rounded to 0.6 mm and roughness wanders ±0.04, as in the Blender studio.
+  The desk is hidden.
   The rig is sized from the product's rest bounds, so it holds still while
   the arm moves. Defined once in `crates/vcad-viewer-wasm/src/studio.rs`.
+- **Moving pictures keep their shading.** While the camera or the arm
+  moves, each pass is blended into a history fetched from where each pixel's
+  surface was a pass ago (its world point carried back through its own
+  link's motion and the previous camera), then clipped to the new pass's
+  neighbourhood, so a turning arm does not smear.
+- **HDR** (`hdr`, above): the picture is the SDR one, in linear values,
+  with what the tone curve pressed against white lifted into the display's
+  headroom, only where the product covers the pixel; the page colour stays
+  exact.
 - **After `createViewer` resolves nothing throws.** `setTool`, `loadScene`,
   and the rest report problems as `error` events. The event's payload is an
   `Error` with a boolean `fatal`: `true` means the device is gone and the
@@ -180,8 +192,10 @@ colour) and `<shot>-<theme>.webp` (q88, through `cwebp`). Cameras follow the
 shop's rules (angles from the base yaw, 36 mm sensor, 6:5, the product
 filling 84 % of the limiting side; `detail` fits the tool end).
 `--match viewer` uses the scene's viewer camera instead, for side-by-sides.
-Not yet carried over from the Blender studio: the 0.6 mm edge bevel and
-the roughness noise.
+The mean is denoised, guided by albedo and normal: `--denoise auto` (the
+default) uses Intel Open Image Denoise when a copy is installed (`$VCAD_OIDN`,
+Homebrew's, or Blender's) and kosm's à-trous otherwise; `oidn`, `atrous` and
+`off` choose. With OIDN, 16 samples are close to Blender's 128.
 
 ## Demo
 

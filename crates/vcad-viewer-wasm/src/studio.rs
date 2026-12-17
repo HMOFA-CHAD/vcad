@@ -130,9 +130,11 @@ pub const RADIANCE_PER_WATT: f32 = 1.0;
 pub const BEVEL_MM: f32 = 0.6;
 /// How far either way roughness wanders: `studio.py`'s noise map range.
 pub const GRAIN_AMPLITUDE: f32 = 0.04;
-/// The roughness grain's cell, millimetres (Blender's noise at scale 180 over
-/// a link-sized object, roughly).
-pub const GRAIN_CELL_MM: f32 = 0.6;
+/// The roughness grain's cell, millimetres. Blender's noise (scale 180 over a
+/// link's bounds) is finer, but it is filtered by many samples a pixel; at
+/// a cell under a pixel this value noise aliases into speckle, so it is kept
+/// at a size a product shot resolves as a soft mottle.
+pub const GRAIN_CELL_MM: f32 = 4.0;
 
 /// The studio set for one product: its theme, where the rig is centred and
 /// how big the product is. Fixed for a scene, so the lights do not swim as

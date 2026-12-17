@@ -190,8 +190,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= size.x || id.y >= size.y { return; }
     let q = vec2<i32>(id.xy);
     let c = over(textureLoad(cur, q, 0));
+    // Coverage rides along in .a, for the blit's highlight lift.
+    let ca = select(1.0, textureLoad(cur, q, 0).a, p.bg.w > 0.5);
     if p.reset != 0u {
-        textureStore(out, q, vec4<f32>(c, 1.0));
+        textureStore(out, q, vec4<f32>(c, ca));
         return;
     }
     var m1 = vec3<f32>(0.0);
@@ -208,12 +210,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));
     let uv = history_uv(q, size);
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
-        textureStore(out, q, vec4<f32>(c, 1.0));
+        textureStore(out, q, vec4<f32>(c, ca));
         return;
     }
-    let past = textureSampleLevel(prev, smp, uv, 0.0).rgb;
-    let h = clamp(past, m1 - p.gamma * sigma, m1 + p.gamma * sigma);
-    textureStore(out, q, vec4<f32>(mix(h, c, p.alpha), 1.0));
+    let past = textureSampleLevel(prev, smp, uv, 0.0);
+    let h = clamp(past.rgb, m1 - p.gamma * sigma, m1 + p.gamma * sigma);
+    textureStore(out, q, vec4<f32>(mix(h, c, p.alpha), mix(past.a, ca, p.alpha)));
 }
 "#;
 
@@ -304,8 +306,13 @@ pub struct Renderer {
     /// The instance poses and camera the last blended pass was traced with.
     prev_poses: Vec<crate::rig::Rigid>,
     prev_camera: Option<([f32; 3], [f32; 3], f32)>,
-    /// The page colour the blit lays the frame over (`.w` 1 = studio look on).
+    /// The blit's uniform: the page colour it lays the frame over (`.w` 1 =
+    /// studio look on), then the HDR word (see `B` in `BLIT_WGSL`).
     blit_bg: wgpu::Buffer,
+    /// The page colour, as last written.
+    page: [f32; 4],
+    /// The display's headroom over SDR white, for an HDR canvas.
+    headroom: f32,
     /// The studio look, when it is on (see [`crate::studio`]).
     studio: Option<Studio>,
     /// The camera azimuth the rig was last placed for.
@@ -315,9 +322,20 @@ pub struct Renderer {
 const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
-// The page colour in .rgb; .w = 1 lays the frame's straight colour over it
-// by its coverage (the studio look), 0 shows the frame as it is.
-@group(0) @binding(2) var<uniform> bg: vec4<f32>;
+// `bg`: the page colour in .rgb; .w = 1 lays the frame's straight colour
+// over it by its coverage (the studio look), 0 shows the frame as it is.
+// `hdr`: .x the display's headroom over SDR white (1 = an SDR canvas), .y 1
+// for an extended-range (rgba16float) canvas, .z 1 when the
+// source is the motion blend, already laid over the page.
+struct B { bg: vec4<f32>, hdr: vec4<f32> }
+@group(0) @binding(2) var<uniform> b: B;
+fn decode(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+// sRGB's curve carried past 1, which is how a browser reads an extended canvas.
+fn encode(l: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - 0.055, l * 12.92, l <= vec3<f32>(0.0031308));
+}
 struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -328,8 +346,21 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
     let t = textureSampleLevel(src, smp, v.uv, 0.0);
-    if bg.w > 0.5 { return vec4<f32>(t.rgb * t.a + bg.rgb * (1.0 - t.a), 1.0); }
-    return vec4<f32>(t.rgb, 1.0);
+    var y = t.rgb;
+    var cov = 1.0;
+    if b.bg.w > 0.5 {
+        cov = t.a;
+        if b.hdr.z < 0.5 { y = t.rgb * t.a + b.bg.rgb * (1.0 - t.a); }
+    }
+    if b.hdr.y < 0.5 { return vec4<f32>(y, 1.0); }
+    // An HDR canvas: the same picture, with what the tone curve pressed
+    // against white (the speculars) lifted into the display's headroom, in
+    // linear light. Only where the product covers the pixel: the page stays
+    // put.
+    var l = decode(y);
+    let k = smoothstep(0.6, 1.0, max(l.r, max(l.g, l.b)));
+    l = l * (1.0 + (b.hdr.x - 1.0) * k * k * cov);
+    return vec4<f32>(encode(l), 1.0);
 }
 "#;
 
@@ -340,9 +371,11 @@ impl Renderer {
     #[wasm_bindgen(constructor)]
     pub fn new(canvas: web_sys::HtmlCanvasElement, format: &str) -> Result<Renderer, JsValue> {
         let ctx = GpuContext::require().map_err(js_err)?;
-        // The tracer writes display-encoded bytes, so neither format is sRGB.
+        // The tracer writes display-encoded bytes, so neither 8-bit format is
+        // sRGB. `rgba16float` asks for an HDR canvas (see `set_hdr`).
         let format = match format {
             "rgba8unorm" => wgpu::TextureFormat::Rgba8Unorm,
+            "rgba16float" => wgpu::TextureFormat::Rgba16Float,
             _ => wgpu::TextureFormat::Bgra8Unorm,
         };
         // kosm-render keeps its `Instance` to itself. On the WebGPU backend
@@ -511,7 +544,7 @@ impl Renderer {
         });
         let blit_bg = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer blit bg"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -527,6 +560,8 @@ impl Renderer {
             taa_layout,
             taa_params,
             blit_bg,
+            page: [0.0; 4],
+            headroom: 1.0,
             studio: None,
             studio_azimuth: f32::NAN,
             taa_latest: None,
@@ -589,7 +624,12 @@ impl Renderer {
                 desired_maximum_frame_latency: 2,
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 view_formats: vec![],
-                color_space: wgpu::SurfaceColorSpace::Auto,
+                // Extended range: values past 1 reach the display's headroom.
+                color_space: if self.format == wgpu::TextureFormat::Rgba16Float {
+                    wgpu::SurfaceColorSpace::ExtendedSrgb
+                } else {
+                    wgpu::SurfaceColorSpace::Auto
+                },
             },
         );
         Ok(())
@@ -818,10 +858,35 @@ impl Renderer {
             }
             None => [0.0; 4],
         };
-        if let Ok(ctx) = GpuContext::require() {
-            ctx.queue
-                .write_buffer(&self.blit_bg, 0, bytemuck::cast_slice(&bg));
-        }
+        self.page = bg;
+    }
+
+    /// How far past SDR white an HDR canvas may go (the display's headroom,
+    /// e.g. 2 to 4 on an XDR panel); 1 keeps highlights at white. Only an
+    /// `rgba16float` canvas uses it.
+    #[wasm_bindgen(js_name = setHdr)]
+    pub fn set_hdr(&mut self, headroom: f32) {
+        self.headroom = if headroom.is_finite() {
+            headroom.clamp(1.0, 16.0)
+        } else {
+            1.0
+        };
+    }
+
+    fn write_blit_uniform(&self, ctx: &GpuContext, composited: bool) {
+        let extended = self.format == wgpu::TextureFormat::Rgba16Float;
+        let u: [f32; 8] = [
+            self.page[0],
+            self.page[1],
+            self.page[2],
+            self.page[3],
+            self.headroom,
+            extended as u32 as f32,
+            composited as u32 as f32,
+            0.0,
+        ];
+        ctx.queue
+            .write_buffer(&self.blit_bg, 0, bytemuck::cast_slice(&u));
     }
 
     /// Trace one pass and put the running average on the canvas.
@@ -1036,6 +1101,9 @@ impl Renderer {
             self.prev_camera = Some((self.eye, self.look_at, self.fov));
             self.taa_latest = Some(1 - k);
             shown = &target.show[1 - k];
+        }
+        if present {
+            self.write_blit_uniform(ctx, self.motion && self.taa_latest.is_some());
         }
         let frame_tex = match present.then(|| self.surface.get_current_texture()) {
             Some(

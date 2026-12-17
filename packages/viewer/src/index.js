@@ -353,6 +353,14 @@ class Viewer {
     // The studio look: the product on the page colour, rig turning with the camera, shadow-only floor.
     this.studio = STUDIO_THEMES[opts.studio] ? opts.studio : null;
     this.studioExposure = opts.studioExposure ?? 1;
+    // HDR: on an extended-range display, an rgba16float canvas whose
+    // highlights reach past SDR white (`hdr: false` keeps SDR, a number sets
+    // the headroom; 'auto' asks the display).
+    const hdrWanted = opts.hdr ?? 'auto';
+    const highRange = typeof matchMedia === 'function' && matchMedia('(dynamic-range: high)').matches;
+    this.hdrHeadroom = hdrWanted === false ? 0
+      : typeof hdrWanted === 'number' ? hdrWanted
+      : highRange ? 2 : 0;
     this.kin = null; // Kinematics for the current scene
     this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
     this.hand = null; // { id, plane point, offset } while the tool is held
@@ -456,7 +464,9 @@ class Viewer {
     if (this.dead || token !== this.loadToken) return false;
 
     if (!this.renderer) {
-      this.renderer = new glue.Renderer(this.canvas, navigator.gpu.getPreferredCanvasFormat());
+      const format = this.hdrHeadroom > 1 ? 'rgba16float' : navigator.gpu.getPreferredCanvasFormat();
+      this.renderer = new glue.Renderer(this.canvas, format);
+      this.renderer.setHdr(Math.max(this.hdrHeadroom, 1));
       this._sizeCanvas();
     }
     // The slabs at their allocated size: what was baked, then room for tools.
