@@ -98,24 +98,86 @@ struct Target {
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     size: (u32, u32),
-    /// Two `rgba16float` history frames for motion blending, ping-ponged:
-    /// `blend[k]` reads the traced frame and `history[k]`, writes
-    /// `history[1 - k]`; `show[k]` blits `history[k]`.
-    blend: [wgpu::BindGroup; 2],
+    /// Two `rgba16float` history frames for motion blending, ping-ponged: a
+    /// blend reads the traced frame and `history[k]`, writes `history[1 -
+    /// k]`; `show[k]` blits `history[k]`.
+    history: [wgpu::TextureView; 2],
     show: [wgpu::BindGroup; 2],
 }
 
-/// Motion blending: a running blend of the frames shown while things move,
-/// with each pixel's history clipped to what its traced 3x3 neighbourhood
-/// allows (mean ± gamma·sigma), so a moving part leaves little trail and the
-/// one-sample grain averages out over about `1 / alpha` frames. Display
-/// space, no guides: cheap, and inside a browser's binding limits.
+/// Motion blending: a running blend of the frames shown while things move.
+/// Each pixel's history is fetched from where its surface *was* — the
+/// primary hit's world point carried back through its own instance's motion
+/// (`prev · cur⁻¹`, from the rig's poses) and projected through the previous
+/// camera — then clipped to what its traced 3x3 neighbourhood allows (mean ±
+/// gamma·sigma), so a turning arm keeps its shading instead of smearing and
+/// the one-sample grain averages out over about `1 / alpha` frames. History
+/// that falls off screen restarts from the traced frame. Display space; four
+/// storage buffers, inside a browser's binding limits.
 const TAA_WGSL: &str = r#"
-struct P { alpha: f32, gamma: f32, reset: u32, pad: u32, bg: vec4<f32> }
+struct Cam { pos: vec4<f32>, fwd: vec4<f32>, right: vec4<f32>, up: vec4<f32> }
+// fwd.w = tan(fov / 2), right.w = aspect.
+struct P {
+    alpha: f32, gamma: f32, reset: u32, tris: u32,
+    bg: vec4<f32>,
+    cur: Cam,
+    prev: Cam,
+    instances: u32, pad0: u32, pad1: u32, pad2: u32,
+}
 @group(0) @binding(0) var cur: texture_2d<f32>;
 @group(0) @binding(1) var prev: texture_2d<f32>;
 @group(0) @binding(2) var out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var<uniform> p: P;
+// kosm's primary hits: plane 0 is (normal, t); the hit index per pixel.
+@group(0) @binding(4) var<storage, read> hits: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> ids: array<u32>;
+// The instance each baked triangle rides, and each instance's prev · cur⁻¹.
+@group(0) @binding(6) var<storage, read> tri_instance: array<u32>;
+@group(0) @binding(7) var<storage, read> motion: array<vec4<f32>>;
+@group(0) @binding(8) var smp: sampler;
+const TRI_BIT: u32 = 0x80000000u;
+const MISS: u32 = 0xFFFFFFFFu;
+const GROUND: u32 = 0xFFFFFFFEu;
+// Where pixel `q`'s surface was last frame, in uv; outside 0..1 when it was
+// off screen (or behind the camera).
+fn history_uv(q: vec2<i32>, size: vec2<u32>) -> vec2<f32> {
+    let i = u32(q.y) * size.x + u32(q.x);
+    let ndc = vec2<f32>(
+        (f32(q.x) + 0.5) / f32(size.x) * 2.0 - 1.0,
+        1.0 - (f32(q.y) + 0.5) / f32(size.y) * 2.0,
+    );
+    let c = p.cur;
+    let dir = normalize(c.fwd.xyz + c.right.xyz * ndc.x * c.fwd.w * c.right.w + c.up.xyz * ndc.y * c.fwd.w);
+    let id = ids[i];
+    let t = hits[i].w;
+    var d: vec3<f32>;
+    if id == MISS || t >= 1e9 {
+        // The backdrop: a direction, which only the camera's turn moves.
+        d = dir;
+    } else {
+        var w = c.pos.xyz + dir * t;
+        if id != GROUND && (id & TRI_BIT) != 0u {
+            let tri = id & ~TRI_BIT;
+            if tri < p.tris {
+                let k = tri_instance[tri];
+                if k < p.instances {
+                    let m0 = motion[3u * k];
+                    let m1 = motion[3u * k + 1u];
+                    let m2 = motion[3u * k + 2u];
+                    let h = vec4<f32>(w, 1.0);
+                    w = vec3<f32>(dot(m0, h), dot(m1, h), dot(m2, h));
+                }
+            }
+        }
+        d = w - p.prev.pos.xyz;
+    }
+    let o = p.prev;
+    let z = dot(d, o.fwd.xyz);
+    if z <= 1e-6 { return vec2<f32>(-1.0); }
+    let x = dot(d, o.right.xyz) / (z * o.fwd.w * o.right.w);
+    let y = dot(d, o.up.xyz) / (z * o.fwd.w);
+    return vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
+}
 // The traced frame as it will be seen: straight colour laid over the page
 // when the studio look is on (`bg.w` = 1), as it is otherwise.
 fn over(t: vec4<f32>) -> vec3<f32> {
@@ -144,10 +206,67 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     m1 /= 9.0;
     let sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));
-    let h = clamp(textureLoad(prev, q, 0).rgb, m1 - p.gamma * sigma, m1 + p.gamma * sigma);
+    let uv = history_uv(q, size);
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        textureStore(out, q, vec4<f32>(c, 1.0));
+        return;
+    }
+    let past = textureSampleLevel(prev, smp, uv, 0.0).rgb;
+    let h = clamp(past, m1 - p.gamma * sigma, m1 + p.gamma * sigma);
     textureStore(out, q, vec4<f32>(mix(h, c, p.alpha), 1.0));
 }
 "#;
+
+/// Size of the blend's uniform: four scalars, the page colour, two cameras,
+/// the instance count (see `P` in [`TAA_WGSL`]).
+const TAA_PARAM_BYTES: u64 = 176;
+
+/// A camera as the blend reprojects through it: position, forward (`.w` the
+/// half-angle tangent), right (`.w` the aspect), up; kosm's derived basis.
+fn taa_camera(eye: [f32; 3], look_at: [f32; 3], fov: f32, aspect: f32) -> [f32; 16] {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |a: [f32; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-12);
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let f = unit(sub(look_at, eye));
+    let r = unit(cross(f, [0.0, 0.0, 1.0]));
+    let u = cross(r, f);
+    [
+        eye[0],
+        eye[1],
+        eye[2],
+        1.0,
+        f[0],
+        f[1],
+        f[2],
+        (fov * 0.5).tan(),
+        r[0],
+        r[1],
+        r[2],
+        aspect,
+        u[0],
+        u[1],
+        u[2],
+        0.0,
+    ]
+}
+
+/// `instance` of every 64-byte triangle in `bytes` (its 14th word).
+fn triangle_instances(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes
+        .as_chunks::<{ crate::rig::TRIANGLE_BYTES }>()
+        .0
+        .iter()
+        .map(|t| u32::from_le_bytes([t[52], t[53], t[54], t[55]]))
+}
 
 /// A baked scene traced into one canvas.
 #[wasm_bindgen]
@@ -176,6 +295,15 @@ pub struct Renderer {
     motion: bool,
     /// Passes traced in motion mode: each gets its own RNG seed.
     motion_passes: u32,
+    /// The instance each baked triangle rides (word 13 of its 64 bytes), on
+    /// the host and on the device, for the blend's reprojection.
+    tri_instance: Vec<u32>,
+    tri_instance_buf: Option<wgpu::Buffer>,
+    /// Each instance's `prev · cur⁻¹`, three rows a piece.
+    motion_buf: Option<wgpu::Buffer>,
+    /// The instance poses and camera the last blended pass was traced with.
+    prev_poses: Vec<crate::rig::Rigid>,
+    prev_camera: Option<([f32; 3], [f32; 3], f32)>,
     /// The page colour the blit lays the frame over (`.w` 1 = studio look on).
     blit_bg: wgpu::Buffer,
     /// The studio look, when it is on (see [`crate::studio`]).
@@ -307,11 +435,40 @@ impl Renderer {
             },
             count: None,
         };
+        let storage = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let taa_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewer taa"),
             entries: &[
                 tex(0),
-                tex(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                storage(4),
+                storage(5),
+                storage(6),
+                storage(7),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -360,7 +517,7 @@ impl Renderer {
         });
         let taa_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer taa"),
-            size: 32,
+            size: TAA_PARAM_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -375,6 +532,11 @@ impl Renderer {
             taa_latest: None,
             motion: false,
             motion_passes: 0,
+            tri_instance: Vec::new(),
+            tri_instance_buf: None,
+            motion_buf: None,
+            prev_poses: Vec::new(),
+            prev_camera: None,
             surface,
             format,
             blit,
@@ -406,6 +568,8 @@ impl Renderer {
         self.motion = on;
         if !on {
             self.taa_latest = None;
+            self.prev_poses.clear();
+            self.prev_camera = None;
         }
     }
 
@@ -470,8 +634,43 @@ impl Renderer {
         }
         self.rig = rig;
         self.pose_dirty = true;
+        self.tri_instance = triangle_instances(&packed.triangles).collect();
+        self.upload_tri_instance(ctx, 0, self.tri_instance.len());
+        self.prev_poses.clear();
+        self.prev_camera = None;
+        self.taa_latest = None;
         self.make_target(ctx, width, height);
         Ok(())
+    }
+
+    /// Put `tri_instance[from..to]` on the device, (re)allocating the buffer
+    /// when the table outgrew it.
+    fn upload_tri_instance(&mut self, ctx: &GpuContext, from: usize, to: usize) {
+        let bytes = (self.tri_instance.len().max(1) * 4) as u64;
+        if self
+            .tri_instance_buf
+            .as_ref()
+            .is_none_or(|b| b.size() < bytes)
+        {
+            self.tri_instance_buf = Some(ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("viewer triangle instances"),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            return self.upload_tri_instance_range(ctx, 0, self.tri_instance.len());
+        }
+        self.upload_tri_instance_range(ctx, from, to);
+    }
+
+    fn upload_tri_instance_range(&self, ctx: &GpuContext, from: usize, to: usize) {
+        if let (Some(buf), true) = (&self.tri_instance_buf, from < to) {
+            ctx.queue.write_buffer(
+                buf,
+                (from * 4) as u64,
+                bytemuck::cast_slice(&self.tri_instance[from..to]),
+            );
+        }
     }
 
     /// Overwrite part of the node slab (`triangles == false`) or the
@@ -492,7 +691,18 @@ impl Renderer {
             NODES_SLAB
         };
         res.write_geometry(ctx, slab, offset as u64, bytes)
-            .map_err(js_err)
+            .map_err(js_err)?;
+        if triangles {
+            let from = offset as usize / crate::rig::TRIANGLE_BYTES;
+            let ids: Vec<u32> = triangle_instances(bytes).collect();
+            let to = from + ids.len();
+            if self.tri_instance.len() < to {
+                self.tri_instance.resize(to, u32::MAX);
+            }
+            self.tri_instance[from..to].copy_from_slice(&ids);
+            self.upload_tri_instance(ctx, from, to);
+        }
+        Ok(())
     }
 
     /// The resolution passes are traced at. Reallocates the frame targets.
@@ -639,14 +849,13 @@ impl Renderer {
         }
         // In motion every pass is traced as a second frame: an even blend with
         // the last pass plus the tracer's own edge-aware filter, with a fresh
-        // seed (frame 1 every pass would repeat one noise pattern).
+        // seed and jitter (frame 1 every pass would repeat one pattern), and
+        // its primary hits written for the blend's reprojection.
         // Until the blend has a history (the start of a motion, or after a
         // resize) passes accumulate as usual from the caller's frame 1; after
         // that each pass is a second frame, blended once with the last.
-        let frame = match (self.motion, self.taa_latest) {
-            (true, Some(_)) => 2,
-            _ => frame,
-        };
+        let blending = self.motion && self.taa_latest.is_some();
+        let frame = if blending { 2 } else { frame };
         if frame == 1 {
             res.reset_accumulation(ctx);
         }
@@ -655,6 +864,21 @@ impl Renderer {
         if self.motion {
             self.motion_passes = self.motion_passes.wrapping_add(1);
             state.seed = self.motion_passes;
+        }
+        if blending {
+            let halton = |mut i: u32, b: u32| {
+                let (mut f, mut r) = (1.0f32, 0.0f32);
+                while i > 0 {
+                    f /= b as f32;
+                    r += f * (i % b) as f32;
+                    i /= b;
+                }
+                r - 0.5
+            };
+            let i = self.motion_passes % 16 + 1;
+            state.jitter_x = halton(i, 2);
+            state.jitter_y = halton(i, 3);
+            state.set_write_hits(true);
         }
         state.enable_edges = 0;
         state.stylize = 0;
@@ -695,26 +919,121 @@ impl Renderer {
                 }
                 None => [0.0; 4],
             };
-            let params: [u32; 8] = [
-                0.2f32.to_bits(),
-                1.0f32.to_bits(),
-                self.taa_latest.is_none() as u32,
-                0,
-                bg[0].to_bits(),
-                bg[1].to_bits(),
-                bg[2].to_bits(),
-                bg[3].to_bits(),
-            ];
+            // Each instance's motion since the last blended pass, and the
+            // camera it was seen from; identity and this camera when there
+            // is no last pass (the blend resets then anyway).
+            let poses = self.rig.instance_poses();
+            let rows: Vec<[f32; 4]> = poses
+                .iter()
+                .enumerate()
+                .flat_map(|(i, cur)| {
+                    let m = match self.prev_poses.get(i) {
+                        Some(prev) => prev.after(&cur.inverse()),
+                        None => crate::rig::Rigid::IDENTITY,
+                    };
+                    (0..3).map(move |r| {
+                        [
+                            m.r[r][0] as f32,
+                            m.r[r][1] as f32,
+                            m.r[r][2] as f32,
+                            m.t[r] as f32,
+                        ]
+                    })
+                })
+                .collect();
+            let motion_bytes = (rows.len().max(1) * 16) as u64;
+            if self
+                .motion_buf
+                .as_ref()
+                .is_none_or(|b| b.size() < motion_bytes)
+            {
+                self.motion_buf = Some(ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("viewer instance motion"),
+                    size: motion_bytes.next_power_of_two(),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            let motion_buf = self.motion_buf.as_ref().expect("just made");
+            if !rows.is_empty() {
+                ctx.queue
+                    .write_buffer(motion_buf, 0, bytemuck::cast_slice(&rows));
+            }
+            let aspect = w as f32 / h as f32;
+            let cur_cam = taa_camera(self.eye, self.look_at, self.fov, aspect);
+            let prev_cam = match self.prev_camera {
+                Some((e, l, f)) => taa_camera(e, l, f, aspect),
+                None => cur_cam,
+            };
+            let mut params = [0u32; (TAA_PARAM_BYTES / 4) as usize];
+            params[0] = 0.15f32.to_bits();
+            params[1] = 1.0f32.to_bits();
+            params[2] = self.taa_latest.is_none() as u32;
+            params[3] = self.tri_instance.len() as u32;
+            for (i, v) in bg.iter().chain(&cur_cam).chain(&prev_cam).enumerate() {
+                params[4 + i] = v.to_bits();
+            }
+            params[40] = poses.len() as u32;
             ctx.queue
                 .write_buffer(&self.taa_params, 0, bytemuck::cast_slice(&params));
+
+            let (hits, ids) = res.primary_hit_buffers();
+            let tri_buf = self
+                .tri_instance_buf
+                .as_ref()
+                .ok_or_else(|| js_err("no triangle table"))?;
+            let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewer taa"),
+                layout: &self.taa_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&target.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&target.history[k]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&target.history[1 - k]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.taa_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: hits.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: ids.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: tri_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: motion_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.taa);
-                pass.set_bind_group(0, &target.blend[k], &[]);
+                pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
             ctx.queue.submit(Some(encoder.finish()));
+            self.prev_poses = poses;
+            self.prev_camera = Some((self.eye, self.look_at, self.fov));
             self.taa_latest = Some(1 - k);
             shown = &target.show[1 - k];
         }
@@ -825,30 +1144,6 @@ impl Renderer {
                     .create_view(&Default::default())
             })
             .collect();
-        let blend = |k: usize| {
-            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("viewer taa"),
-                layout: &self.taa_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&history[k]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&history[1 - k]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.taa_params.as_entire_binding(),
-                    },
-                ],
-            })
-        };
         let show = |k: usize| {
             ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("viewer blit"),
@@ -869,13 +1164,14 @@ impl Renderer {
                 ],
             })
         };
-        let (blend, show) = ([blend(0), blend(1)], [show(0), show(1)]);
+        let show = [show(0), show(1)];
+        let [h0, h1]: [wgpu::TextureView; 2] = history.try_into().expect("two");
         self.taa_latest = None;
         self.target = Some(Target {
             view,
             bind_group,
             size: (width, height),
-            blend,
+            history: [h0, h1],
             show,
         });
     }

@@ -262,6 +262,21 @@ impl Rig {
         out
     }
 
+    /// Where each instance sits in the world at the current angles.
+    pub fn instance_poses(&self) -> Vec<Rigid> {
+        let poses = self.fk();
+        self.instances
+            .iter()
+            .map(|inst| {
+                if inst.link == WORLD {
+                    Rigid::IDENTITY
+                } else {
+                    poses[inst.link as usize]
+                }
+            })
+            .collect()
+    }
+
     /// The instance records for the current pose: nodes `0 ..= 2n`, ready for
     /// a partial write at offset 0 of the node slab.
     pub fn records(&self) -> Vec<u8> {
