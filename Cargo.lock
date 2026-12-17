@@ -2577,7 +2577,7 @@ dependencies = [
 [[package]]
 name = "kosm-render"
 version = "0.2.0"
-source = "git+https://github.com/ecto/kosm?rev=c45ca044f235e367fbfb026989213ac516fec427#c45ca044f235e367fbfb026989213ac516fec427"
+source = "git+https://github.com/ecto/kosm?rev=b90a6c28239e75917f6b5fcafb616cd592859087#b90a6c28239e75917f6b5fcafb616cd592859087"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -7452,6 +7452,7 @@ dependencies = [
  "flate2",
  "js-sys",
  "kosm-render",
+ "libloading",
  "png",
  "pollster",
  "serde_json",

@@ -1,0 +1,16 @@
+{
+  "id": "2026-12-17-viewer-studio-finish",
+  "version": "0.11.0",
+  "date": "2026-12-17",
+  "category": "feat",
+  "title": "Viewer: finished studio look, motion TAA, HDR, denoised stills",
+  "summary": "Studio light in physical units with floor bounce, 0.6 mm edge bevel and roughness grain; motion-vector TAA; HDR canvas on XDR displays; OIDN-denoised stills and a look-regression check.",
+  "features": [
+    "rendering",
+    "raytrace",
+    "webgpu",
+    "denoise",
+    "hdr"
+  ],
+  "mcpTools": []
+}
