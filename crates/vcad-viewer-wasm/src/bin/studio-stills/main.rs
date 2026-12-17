@@ -14,6 +14,10 @@
 //! product's heading (the base yaw), a 36 mm-wide sensor, 6:5, and the
 //! product filling 84 % of the limiting side. `--match viewer` uses the
 //! scene's own viewer camera instead, for side-by-sides with the live page.
+//! The mean is denoised (OIDN when a copy is installed, kosm's à-trous
+//! otherwise; `--denoise off` keeps the raw mean).
+
+mod denoise;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -75,6 +79,7 @@ struct Args {
     samples: u32,
     width: u32,
     match_viewer: bool,
+    denoise: bool,
 }
 
 fn args() -> Result<Args, String> {
@@ -90,6 +95,7 @@ fn args() -> Result<Args, String> {
         samples: 256,
         width: 1800,
         match_viewer: false,
+        denoise: true,
     };
     let list = |s: String| s.split(',').map(str::to_owned).collect::<Vec<_>>();
     while let Some(k) = it.next() {
@@ -102,6 +108,7 @@ fn args() -> Result<Args, String> {
             "--samples" => a.samples = val()?.parse().map_err(|e| format!("--samples: {e}"))?,
             "--width" => a.width = val()?.parse().map_err(|e| format!("--width: {e}"))?,
             "--match" => a.match_viewer = val()? == "viewer",
+            "--denoise" => a.denoise = val()? != "off",
             _ if k.starts_with("--") => return Err(format!("unknown option {k}")),
             _ => pos.push(PathBuf::from(k)),
         }
@@ -510,6 +517,8 @@ fn run() -> Result<(), String> {
             res.set_lights(ctx, &studio.lights(cam_az as f32));
             let n = (shot.width * shot.height) as usize;
             let (mut rgb, mut alpha) = (vec![0f64; n * 3], vec![0f64; n]);
+            let (mut albedo, mut normal) = (vec![0f64; n * 3], vec![0f64; n * 3]);
+            let (mut depth, mut lum2) = (vec![0f64; n], vec![0f64; n]);
             for s in 1..=a.samples {
                 let mut state = GpuRenderState::new(s);
                 state.enable_edges = 0;
@@ -526,17 +535,68 @@ fn run() -> Result<(), String> {
                 for (acc, v) in alpha.iter_mut().zip(&film.alpha) {
                     *acc += *v as f64;
                 }
+                for (acc, v) in albedo.iter_mut().zip(&film.albedo) {
+                    *acc += *v as f64;
+                }
+                for (acc, v) in normal.iter_mut().zip(&film.normal) {
+                    *acc += *v as f64;
+                }
+                for (i, acc) in depth.iter_mut().enumerate() {
+                    *acc += film.depth[i] as f64;
+                    let c = &film.rgb[i * 3..i * 3 + 3];
+                    let l = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) as f64;
+                    lum2[i] += l * l;
+                }
+            }
+            let k = 1.0 / a.samples as f64;
+            let mean = |v: &[f64]| v.iter().map(|x| (x * k) as f32).collect::<Vec<f32>>();
+            let mut rgb = mean(&rgb);
+            let mut alpha = mean(&alpha);
+            if a.denoise {
+                let (albedo, depth) = (mean(&albedo), mean(&depth));
+                // Unit normals from the summed ones; zero where nothing was hit.
+                let normal: Vec<f32> = normal
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .flat_map(|c| {
+                        let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+                        let s = if l > 1e-9 { 1.0 / l } else { 0.0 };
+                        [c[0] * s, c[1] * s, c[2] * s].map(|v| v as f32)
+                    })
+                    .collect();
+                // Variance of the mean's luminance: (E[l²] − E[l]²) / spp.
+                let variance: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let c = &rgb[i * 3..i * 3 + 3];
+                        let m = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) as f64;
+                        ((lum2[i] * k - m * m).max(0.0) * k) as f32
+                    })
+                    .collect();
+                let used = denoise::run(denoise::Frame {
+                    w: shot.width as usize,
+                    h: shot.height as usize,
+                    rgb: &mut rgb,
+                    alpha: &mut alpha,
+                    albedo: &albedo,
+                    normal: &normal,
+                    depth: &depth,
+                    variance: &variance,
+                });
+                match used {
+                    denoise::Used::Oidn(p) => println!("denoised: OIDN ({})", p.display()),
+                    denoise::Used::Atrous => println!("denoised: à-trous"),
+                }
             }
             let page = theme.page();
-            let k = 1.0 / a.samples as f64;
             let mut px16 = Vec::with_capacity(n * 6);
             let mut px8 = Vec::with_capacity(n * 3);
             for i in 0..n {
-                let al = (alpha[i] * k).clamp(0.0, 1.0) as f32;
+                let al = alpha[i].clamp(0.0, 1.0);
                 // Straight colour of what covered the pixel, tone mapped once,
                 // then over the page in sRGB, as the browser lays it.
                 let c = if al > 1e-4 {
-                    [0, 1, 2].map(|j| (rgb[i * 3 + j] * k) as f32 / al)
+                    [0, 1, 2].map(|j| rgb[i * 3 + j].max(0.0) / al)
                 } else {
                     [0.0; 3]
                 };

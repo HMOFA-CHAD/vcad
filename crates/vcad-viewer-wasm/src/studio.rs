@@ -73,10 +73,6 @@ struct Panel {
     colour: [f32; 3],
     /// Blender area-light watts, dark page then light page.
     watts: [f32; 2],
-    /// Calibration against the Blender references, on top of
-    /// [`RADIANCE_PER_WATT`]: the rims land weaker here than in Cycles (its
-    /// grazing Fresnel on the glossy shells), so they get more.
-    gain: f32,
 }
 
 const RIG: [Panel; 4] = [
@@ -88,7 +84,6 @@ const RIG: [Panel; 4] = [
         size: [1.4, 1.4],
         colour: [1.0, 0.98, 0.95],
         watts: [45.0, 60.0],
-        gain: 1.0,
     },
     // top
     Panel {
@@ -98,7 +93,6 @@ const RIG: [Panel; 4] = [
         size: [1.8, 1.8],
         colour: [1.0, 1.0, 1.0],
         watts: [22.0, 30.0],
-        gain: 1.0,
     },
     // rim left, muni orange
     Panel {
@@ -108,7 +102,6 @@ const RIG: [Panel; 4] = [
         size: [0.12, 1.6],
         colour: [1.0, 0.24, 0.0],
         watts: [84.0, 35.0],
-        gain: RIM_GAIN,
     },
     // rim right, cool
     Panel {
@@ -118,19 +111,17 @@ const RIG: [Panel; 4] = [
         size: [0.18, 1.6],
         colour: [0.95, 0.97, 1.0],
         watts: [96.0, 40.0],
-        gain: RIM_GAIN,
     },
 ];
 
-/// Radiance per Blender watt per square metre: `W / (pi A)` would be the
-/// physical conversion; this is where it is calibrated against the Blender
-/// references (`studio.py --match viewer`, the same camera) rather than
-/// trusted. Fitted by eye on the key-lit faces of the Lymb Pro hero.
-pub const RADIANCE_PER_WATT: f32 = 0.25;
-
-/// The rims' extra calibration (see `Panel::gain`), fitted on the base's
-/// rim-lit flank in the same comparison.
-const RIM_GAIN: f32 = 2.5;
+/// Radiance per Blender watt per square metre of panel, times `pi`: a Cycles
+/// area light of `P` watts and area `A` emits `P / (pi A)`. Taken as is, with
+/// no fitting: against `studio.py --match viewer`'s single-AgX PNG master the
+/// Lymb Pro hero matches face for face (rim side 156 vs 156, sphere 180 vs
+/// 174, end caps 120 vs 128 of 255) once the catcher floor bounces as
+/// Cycles' does. (The shop's earlier WebPs were AgX'd twice; a darker grade
+/// than this is [`Studio::exposure`], not the rig.)
+pub const RADIANCE_PER_WATT: f32 = 1.0;
 
 /// The studio set for one product: its theme, where the rig is centred and
 /// how big the product is. Fixed for a scene, so the lights do not swim as
@@ -171,8 +162,8 @@ impl Studio {
                 let (w, h) = (p.size[0] * s * 0.5, p.size[1] * s * 0.5);
                 let area_m2 = (p.size[0] * s_m) * (p.size[1] * s_m);
                 let watts = if dark { p.watts[0] } else { p.watts[1] };
-                let l = self.exposure * RADIANCE_PER_WATT * p.gain * watts
-                    / (std::f32::consts::PI * area_m2);
+                let l =
+                    self.exposure * RADIANCE_PER_WATT * watts / (std::f32::consts::PI * area_m2);
                 GpuAreaLight {
                     center: [center[0], center[1], center[2], 0.0],
                     u: [up[0] * h, up[1] * h, up[2] * h, 0.0],

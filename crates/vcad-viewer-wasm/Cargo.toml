@@ -24,10 +24,12 @@ serde_json = { workspace = true, optional = true }
 flate2 = { version = "1", optional = true }
 png = { version = "0.18", optional = true }
 pollster = { workspace = true, optional = true }
+# OIDN, loaded at run time when a copy is installed (see studio-stills/denoise.rs).
+libloading = { version = "0.8", optional = true }
 
 [features]
-# The native stills renderer, `src/bin/studio-stills.rs`.
-stills = ["dep:serde_json", "dep:flate2", "dep:png", "dep:pollster"]
+# The native stills renderer, `src/bin/studio-stills/`.
+stills = ["dep:serde_json", "dep:flate2", "dep:png", "dep:pollster", "dep:libloading"]
 
 [[bin]]
 name = "studio-stills"
