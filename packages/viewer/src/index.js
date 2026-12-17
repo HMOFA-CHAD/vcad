@@ -34,6 +34,13 @@ const MIN_SETTLE_PIXELS = 110_000;
 const MAX_SETTLE_PIXELS = 700_000;
 // Later passes trace deeper paths than the first; measured, not derived.
 const SETTLE_COST_OVER_DRAFT = 1.7;
+// Refine: once settled, the picture is traced again nearer the canvas's own
+// resolution (the settle is sized for speed and stretched), hidden until it
+// has as many samples as the settle had, then shown as it goes on to
+// REFINE_SAMPLES. Its size is the largest whose one pass costs about
+// REFINE_PASS_MS, so an interaction never waits on more than that.
+const REFINE_SAMPLES = 256;
+const REFINE_PASS_MS = 150;
 const ORBIT_DEG_PER_PX = 0.35;
 
 // ---------------------------------------------------------------- boot
@@ -336,7 +343,7 @@ class Viewer {
     this.toolToken = 0;
 
     // The render loop's state.
-    this.phase = 'idle'; // 'draft' | 'settle' | 'idle'
+    this.phase = 'idle'; // 'draft' | 'settle' | 'refine' | 'idle'
     this.frame = 0;
     this.changed = false;
     this.lastChange = 0;
@@ -826,6 +833,16 @@ class Viewer {
     return Math.max(MIN_SETTLE_PIXELS, Math.min(affordable, MAX_SETTLE_PIXELS));
   }
 
+  // The refine size: one pass near REFINE_PASS_MS, never past the canvas.
+  // Priced from the settle just run (the same depth, measured whole), not
+  // from draft passes, which carry start-up costs.
+  _refinePixels() {
+    const [w, h] = this.stats.settleSize;
+    if (!this.stats.settleMs || !w) return 0;
+    const perPixel = this.stats.settleMs / (SETTLE_SAMPLES * w * h);
+    return REFINE_PASS_MS / perPixel;
+  }
+
   _setRenderSize([w, h]) {
     if (this.renderSize[0] === w && this.renderSize[1] === h) return;
     this.renderer.setRenderSize(w, h);
@@ -965,6 +982,8 @@ class Viewer {
   //         DRAFT_BUDGET_MS, restarted by every change.
   // settle: once nothing has changed for SETTLE_DELAY_MS and the pointer is
   //         up, accumulate SETTLE_SAMPLES at the settle size.
+  // refine: then the same again nearer canvas resolution, shown once it has
+  //         SETTLE_SAMPLES, on to REFINE_SAMPLES.
   // idle:   nothing is scheduled at all until the next change.
 
   _invalidate() {
@@ -1092,6 +1111,39 @@ class Viewer {
         this.player.holdUntil = Math.min(this.player.holdUntil, performance.now() + HOLD_AFTER_SETTLE_MS);
       }
       this.emit('settled', { ...this.stats });
+      // Refine when a bigger picture is affordable; otherwise go on adding
+      // samples to this one, shown as they land.
+      const size = this._fit(this._refinePixels());
+      this.refineFresh = size[0] * size[1] > this.renderSize[0] * this.renderSize[1] * 1.2;
+      if (this.refineFresh) {
+        this._setRenderSize(size);
+        this.frame = 0;
+      }
+      this.phase = 'refine';
+      this.batch = 1;
+      return true;
+    }
+
+    if (this.phase === 'refine') {
+      this._applyCamera();
+      const n = Math.min(this.batch, REFINE_SAMPLES - this.frame);
+      const t0 = performance.now();
+      let last;
+      for (let i = 0; i < n; i++) {
+        ++this.frame;
+        // Hidden until it is no noisier than the settle it replaces.
+        const show = i === n - 1 && (!this.refineFresh || this.frame >= SETTLE_SAMPLES);
+        last = this.renderer.render(this.frame, show);
+      }
+      await last;
+      const ms = performance.now() - t0;
+      if (ms < SETTLE_TICK_MS * 0.6) this.batch = Math.min(this.batch + 1, 16);
+      else if (ms > SETTLE_TICK_MS * 1.5) this.batch = Math.max(1, this.batch >> 1);
+      if (this.dead || this.changed) return !this.dead;
+      if (this.frame < REFINE_SAMPLES) return true;
+      this.phase = 'idle';
+      this.stats.samples = this.frame;
+      this.stats.refineSize = [...this.renderSize];
       return false;
     }
     return false;

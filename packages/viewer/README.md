@@ -84,6 +84,13 @@ Behaviour worth knowing:
   surface was a pass ago (its world point carried back through its own
   link's motion and the previous camera), then clipped to the new pass's
   neighbourhood, so a turning arm does not smear.
+- **Then it refines.** The 64-sample settle is sized to finish in about
+  3 s, so it is traced well under the canvas's resolution and stretched.
+  Once it is done the picture is traced again at the largest size whose
+  pass costs about 150 ms (priced from the settle's own timing; 1168×976 on
+  an M-series Mac against the settle's 480×400), hidden until it has 64
+  samples, then shown as it goes on to 256 (about 30 s there). Any change
+  drops straight back to drafting; `stats.refineSize` reports the size.
 - **Settling stays calm.** When the motion stops, the sharp picture fades
   in over the last moving frame instead of cutting to it, and a settling
   average drops sparkle as it lands: a sample brighter than 16 times its
