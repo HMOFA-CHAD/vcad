@@ -7,18 +7,19 @@ OUT gets pro/ and mini/, each a scene.json with its slabs beside it and one pair
 
     OUT/pro/scene.json  nodes.bin.gz  triangles.bin.gz
     OUT/pro/tools/knub.nodes.bin.gz  knub.triangles.bin.gz  gryp.nodes.bin.gz  gryp.triangles.bin.gz
+    OUT/mini/tools/knub.*  gryp-mini.*
 
 What it does, per arm:
   1. Asks the arm's own generator (rose: arm/rose_fork.py + skin_v10.py, read-only, run from a copy) for the arm at
-     q = 0 split into rigid links, the FK table, and the joint ranges; and the tool generators (arm/tool/gen_chuk.py,
-     gen_gryp.py) for the chuk, the knub and the gryp, placed on the J7 output face in the tool link's frame.
+     q = 0 split into rigid links, the FK table, and the joint ranges; and the tool generators (arm/tool/gen_chuk.py
+     for the chuk and the knub, gryp4.py for the gryp and gryp mini), placed on the J7 output face in the tool link's frame.
   2. Tessellates every part with `vcad export` (GLB, one mesh per root, so each keeps its material).
   3. Welds each mesh and gives every corner a crease-angle shading normal.
   4. Packs one BLAS per link, plus the desk, the bare flange and each tool, with vcad-kernel-raytrace's
      `bake_instanced` example, and cuts the tool BLASes off the end of both slabs into their own files.
   5. Byte-shuffles and gzips the slabs, and writes scene.json.
 
-Inputs (override with env): LYMB_ARM_DIR, LYMB_TOOL_DIR (rose checkouts), VCAD (the vcad CLI), BAKE_INSTANCED (the
+Inputs (override with env): LYMB_ARM_DIR, LYMB_TOOL_DIR, LYMB_GRYP_DIR (rose checkouts), VCAD (the vcad CLI), BAKE_INSTANCED (the
 packer); the last two default to this repo's target/release. Nothing is written outside OUT and --work.
 """
 import gzip
@@ -36,21 +37,22 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
 ARM = os.environ.get('LYMB_ARM_DIR', os.path.expanduser('~/Developer/rose/.claude/worktrees/lymb-mini/arm'))
 TOOL = os.environ.get('LYMB_TOOL_DIR', os.path.expanduser('~/Developer/rose/.claude/worktrees/gryp-nub/arm/tool'))
+# gryp D "wrist" (gryp4.py): Cam's pick for the gryp's look, 2026-12-16. The chuk still comes from TOOL.
+GRYP = os.environ.get('LYMB_GRYP_DIR', os.path.expanduser('~/Developer/rose/.claude/worktrees/gryp-beauty-618404/arm/tool'))
 VCAD = os.environ.get('VCAD', os.path.join(REPO, 'target', 'release', 'vcad'))
 PACKER = os.environ.get('BAKE_INSTANCED', os.path.join(REPO, 'target', 'release', 'examples', 'bake_instanced'))
 
-# name: (ROSE_ARM, colourways, gen_chuk --arm, {tool: knub ball diameter or 0 for the gryp})
+# name: (ROSE_ARM, colourways, gen_chuk --arm, {tool id: knub ball diameter, or (gryp4 size, mm between the fingertips)})
 ARMS = {
-    'pro': ('v10', ('black', 'white'), 'rs00', {'knub': 72, 'gryp': 0}),
-    'mini': ('lymb-mini', ('black',), 'el05', {'knub': 64}),
+    'pro': ('v10', ('black', 'white'), 'rs00', {'knub': 72, 'gryp': ('gryp', 80.0)}),
+    'mini': ('lymb-mini', ('black',), 'el05', {'knub': 64, 'gryp-mini': ('mini', 50.0)}),
 }
 # The pose the arm is shown in: render_v10.DESK_POSES['ready'] (read from the arm's code at bake time).
 POSE = 'ready'
 # Desk slab, mm, top at z = 0 (the pedestal's foot stands on it): render_v10.scene_desk2's.
 DESK = ((-330.0, -420.0, -30.0), (570.0, 420.0, 0.0))
 DESK_MATERIAL = ('desk', [0.032, 0.03, 0.028, 0.0, 0.5])     # a dark stage (the stills' desk is 0.80 0.79 0.76, 0.62)
-GRYP_OPEN = 60.0                           # mm between the fingertips
-GRYP_SEAT = -(90.0 + 3.175 + 5.0) - 6.0    # gen_gryp's BH + T + CHUK_T, onto gen_chuk's interface plane (-T_AD)
+CHUK_FACE = -6.0                           # gen_chuk's interface plane (-T_AD), where a tool's chuk plate top sits
 GRID = 128.0                               # positions snap to 1/128 mm
 CREASE_DEG = 38.0                          # corners sharper than this stay sharp
 # One camera for every arm, so switching scenes keeps the picture comparable: it looks at the centre of the Pro's
@@ -268,18 +270,50 @@ def csg_mesh(solid):
 MOUNT_R = ((0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))
 
 
-def tool_parts(tool, chuk_arm, knub_d):
-    """The chuk + tool in the chuk frame (mm). -> (materials, [(name, loon solid, material)])."""
-    if tool == 'knub':
-        return posed_parts(gen('gen_chuk.py', '--arm', chuk_arm, '--tool', '--locked', '--knub', knub_d), {})
-    mats, items = posed_parts(gen('gen_chuk.py', '--arm', chuk_arm, '--tool', '--locked'), {})
-    h = GRYP_OPEN / 2
-    m, ps = posed_parts(gen('gen_gryp.py', '--open', GRYP_OPEN),
-                        {'finger_l': h, 'finger_r': h, 'pinion': -math.degrees(h / 10.0)})
-    mats.update(m)
-    # gryp's own plain 'chuk_tool_plate' cylinder is replaced by gen_chuk's (lugs, bores, pad strip): same envelope
-    items += [(n, '[translate 0 0 %.3f %s]' % (GRYP_SEAT, b), mt) for n, b, mt in ps if n != 'chuk_tool_plate']
+GRYP4 = """
+import sys
+import numpy   # before the path insert: that folder's numbers.py shadows the stdlib module numpy needs
+sys.path.insert(0, sys.argv[1])
+import gryp3, gryp4
+g = gryp4.Gryp4(sys.argv[2], float(sys.argv[3]), detail=False)      # detail=False, as gryp's own renders: no teeth
+z = %r - g.seat()
+print(gryp3.MATS)
+print(g.loon(sys.argv[4], prefix='g', tag='bake-' + sys.argv[2], t=(0.0, 0.0, z), skip=('chuk_tool_plate',),
+             place=lambda b: '[translate 0 0 %%.4f %%s]' %% (z, b)))
+""" % CHUK_FACE
+
+
+def gryp4_parts(size, opening, work):
+    """gryp4, posed open, its chuk plate top on the chuk's interface plane. Its shell, jaws and pads are meshes, which
+    it writes as STLs into `work` (the loon imports them by name). Its own plain chuk plate gives way to gen_chuk's."""
+    r = subprocess.run([sys.executable, '-B', '-c', GRYP4, GRYP, size, str(opening), work], capture_output=True, text=True,
+                       cwd=work, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+    if r.returncode:
+        raise SystemExit(r.stderr[-2000:])
+    src = r.stdout
+    mats = {m.group(1): [float(v) for v in m.group(2).split()]
+            for m in re.finditer(r'\[material "([^"]+)" ([-\d.eE ]+)\]', src)}
+    lets, i = {}, 0
+    while True:
+        i = src.find('[let ', i)
+        if i < 0:
+            break
+        e = _match(src, i)
+        key, rest = src[i + 5:e - 1].split(' ', 1)
+        lets[key] = rest.strip()
+        i = e
+    items = [(key[2:], lets[key], mat) for key, mat in re.findall(r'\[root (\S+) "([^"]+)"\]', src)]
     return mats, items
+
+
+def tool_parts(tool, spec, chuk_arm, work):
+    """The chuk + tool in the chuk frame (mm). -> (materials, [(name, loon solid, material)])."""
+    if not isinstance(spec, tuple):
+        return posed_parts(gen('gen_chuk.py', '--arm', chuk_arm, '--tool', '--locked', '--knub', spec), {})
+    mats, items = posed_parts(gen('gen_chuk.py', '--arm', chuk_arm, '--tool', '--locked'), {})
+    m, ps = gryp4_parts(spec[0], spec[1], work)
+    mats.update(m)
+    return mats, items + ps
 
 
 # ---------------------------------------------------------------- meshes
@@ -421,8 +455,8 @@ def bake(name, out_root, work_root):
     Rm = np.array(MOUNT_R)
     tm = np.array(info['mount']) * 1e3
     tool_mats = {}
-    for tool, knub_d in tools.items():
-        mats, items = tool_parts(tool, chuk_arm, knub_d)
+    for tool, spec_t in tools.items():
+        mats, items = tool_parts(tool, spec_t, chuk_arm, work)
         tool_mats.update({'tool_' + k: v for k, v in mats.items()})
         lets, roots, groups = [], [], {}
         for pname, body, mat in items:
@@ -527,7 +561,7 @@ def bake(name, out_root, work_root):
         return r.stdout.strip() or None
     manifest = dict(
         format='vcad-viewer-scene', version=1, name='lymb-' + name, units='mm',
-        source=dict(arm=git(ARM), tools=git(TOOL), vcad=git(REPO), rose_arm=rose_arm, pose=POSE),
+        source=dict(arm=git(ARM), tools=git(TOOL), gryp=git(GRYP), vcad=git(REPO), rose_arm=rose_arm, pose=POSE),
         slabs=slabs, links=links, joints=joints, instances=inst_out,
         materials=mat_names, colorways={cw: table(cw) for cw in colourways}, defaultColorway=colourways[0],
         tools=tools_out,
