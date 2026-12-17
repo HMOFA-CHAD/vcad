@@ -2577,7 +2577,7 @@ dependencies = [
 [[package]]
 name = "kosm-render"
 version = "0.2.0"
-source = "git+https://github.com/ecto/kosm?rev=b90a6c28239e75917f6b5fcafb616cd592859087#b90a6c28239e75917f6b5fcafb616cd592859087"
+source = "git+https://github.com/ecto/kosm?rev=e6f1dc3bde7cd6e2123062c9609ea24164d48d0a#e6f1dc3bde7cd6e2123062c9609ea24164d48d0a"
 dependencies = [
  "bytemuck",
  "js-sys",

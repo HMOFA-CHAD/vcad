@@ -84,6 +84,11 @@ Behaviour worth knowing:
   surface was a pass ago (its world point carried back through its own
   link's motion and the previous camera), then clipped to the new pass's
   neighbourhood, so a turning arm does not smear.
+- **Settling stays calm.** When the motion stops, the sharp picture fades
+  in over the last moving frame instead of cutting to it, and a settling
+  average drops sparkle as it lands: a sample brighter than 16 times its
+  pixel's running mean is scaled down to that (kosm's outlier cap; on the
+  stills this removes 70-90 % of the specks for mean ΔE under 0.1).
 - **HDR** (`hdr`, above): the picture is the SDR one, in linear values,
   with what the tone curve pressed against white lifted into the display's
   headroom, only where the product covers the pixel; the page colour stays

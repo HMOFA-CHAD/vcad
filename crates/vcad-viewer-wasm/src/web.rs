@@ -94,15 +94,29 @@ struct Look {
     env: Option<[[f32; 3]; 3]>,
 }
 
+/// kosm's outlier cap for settling passes: a sample brighter than this many
+/// times the pixel's running average is scaled down to it. Measured on the
+/// Lymb stills at 64 spp: 16 removes 70-90 % of the sparkle and moves the
+/// picture by mean dE 0.02-0.08 from the uncapped reference; 8 removes more
+/// but starts to dim the highlights.
+const OUTLIER_CAP: u32 = 16;
+
 struct Target {
     view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
     size: (u32, u32),
     /// Two `rgba16float` history frames for motion blending, ping-ponged: a
     /// blend reads the traced frame and `history[k]`, writes `history[1 -
-    /// k]`; `show[k]` blits `history[k]`.
+    /// k]`, and the blit shows `history[1 - k]`.
     history: [wgpu::TextureView; 2],
-    show: [wgpu::BindGroup; 2],
+    history_tex: [wgpu::Texture; 2],
+}
+
+/// The last motion frame, kept when motion stops so the settle can fade in
+/// over it rather than cut to its first noisy passes.
+struct Fade {
+    view: wgpu::TextureView,
+    /// How much of it is shown, 1 → 0 as the settle builds (`setFade`).
+    weight: f32,
 }
 
 /// Motion blending: a running blend of the frames shown while things move.
@@ -311,6 +325,10 @@ pub struct Renderer {
     blit_bg: wgpu::Buffer,
     /// The page colour, as last written.
     page: [f32; 4],
+    /// See [`Fade`].
+    fade: Option<Fade>,
+    /// A 1×1 texture bound where there is no fade.
+    no_fade: wgpu::TextureView,
     /// The display's headroom over SDR white, for an HDR canvas.
     headroom: f32,
     /// The studio look, when it is on (see [`crate::studio`]).
@@ -322,11 +340,15 @@ pub struct Renderer {
 const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
+// The last motion frame (laid over the page), faded out over the settle by
+// `hdr.w`; a 1x1 stand-in when there is none.
+@group(0) @binding(3) var fade: texture_2d<f32>;
 // `bg`: the page colour in .rgb; .w = 1 lays the frame's straight colour
 // over it by its coverage (the studio look), 0 shows the frame as it is.
 // `hdr`: .x the display's headroom over SDR white (1 = an SDR canvas), .y 1
 // for an extended-range (rgba16float) canvas, .z 1 when the
-// source is the motion blend, already laid over the page.
+// source is the motion blend, already laid over the page, .w how much of
+// `fade` to show over it.
 struct B { bg: vec4<f32>, hdr: vec4<f32> }
 @group(0) @binding(2) var<uniform> b: B;
 fn decode(c: vec3<f32>) -> vec3<f32> {
@@ -345,30 +367,39 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
     return o;
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
-    let t = textureSampleLevel(src, smp, v.uv, 0.0);
+    var c = resolve(textureSampleLevel(src, smp, v.uv, 0.0), b.hdr.z > 0.5);
+    if b.hdr.w > 0.0 {
+        let f = resolve(textureSampleLevel(fade, smp, v.uv, 0.0), true);
+        c = mix(c, f, b.hdr.w);
+    }
+    return vec4<f32>(c, 1.0);
+}
+// One source texel to what the canvas shows. `composited`: it is already
+// over the page (the motion blend), with coverage in .a.
+fn resolve(t: vec4<f32>, composited: bool) -> vec3<f32> {
     let hdr = b.hdr.y > 0.5;
     if b.bg.w < 0.5 {
-        if hdr { return vec4<f32>(encode(lift(decode(t.rgb))), 1.0); }
-        return vec4<f32>(t.rgb, 1.0);
+        if hdr { return encode(lift(decode(t.rgb))); }
+        return t.rgb;
     }
     let a = t.a;
     let page = b.bg.rgb * (1.0 - a);
     if !hdr {
-        if b.hdr.z > 0.5 { return vec4<f32>(t.rgb, 1.0); }
-        return vec4<f32>(t.rgb * a + page, 1.0);
+        if composited { return t.rgb; }
+        return t.rgb * a + page;
     }
     // An HDR canvas lifts only the product's own colour, then lays it over
     // the page as before, so neither the page nor an edge blended with it
     // (bright on the light theme) is pushed past white. The motion blend
     // stores colour already over the page: take the page back out.
     var p = t.rgb;
-    if b.hdr.z > 0.5 { p = (t.rgb - page) / max(a, 1e-3); }
+    if composited { p = (t.rgb - page) / max(a, 1e-3); }
     p = clamp(p, vec3<f32>(0.0), vec3<f32>(1.0));
     let lifted = encode(lift(decode(p)));
     // Thin coverage makes the recovered colour noisy: lift it only where the
     // product mostly covers the pixel.
     let q = mix(p, lifted, smoothstep(0.5, 1.0, a));
-    return vec4<f32>(q * a + page, 1.0);
+    return q * a + page;
 }
 // What the tone curve pressed against white (the speculars), lifted into
 // the display's headroom, in linear light.
@@ -437,6 +468,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -471,6 +512,22 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let no_fade = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewer no fade"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
 
         let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -575,6 +632,8 @@ impl Renderer {
             taa_params,
             blit_bg,
             page: [0.0; 4],
+            fade: None,
+            no_fade,
             headroom: 1.0,
             studio: None,
             studio_azimuth: f32::NAN,
@@ -615,10 +674,55 @@ impl Renderer {
     #[wasm_bindgen(js_name = setMotion)]
     pub fn set_motion(&mut self, on: bool) {
         self.motion = on;
-        if !on {
-            self.taa_latest = None;
-            self.prev_poses.clear();
-            self.prev_camera = None;
+        if on {
+            self.fade = None;
+            return;
+        }
+        // Keep the last frame shown, to fade the settle in over.
+        if let (Some(k), Some(t), Ok(ctx)) = (self.taa_latest, &self.target, GpuContext::require())
+        {
+            let (w, h) = t.size;
+            let size = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewer fade"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(
+                t.history_tex[k].as_image_copy(),
+                tex.as_image_copy(),
+                size,
+            );
+            ctx.queue.submit(Some(encoder.finish()));
+            self.fade = Some(Fade {
+                view: tex.create_view(&Default::default()),
+                weight: 1.0,
+            });
+        }
+        self.taa_latest = None;
+        self.prev_poses.clear();
+        self.prev_camera = None;
+    }
+
+    /// How much of the last motion frame to lay over the settling picture
+    /// (1 = only it, 0 = gone, which also frees it). Only meaningful after
+    /// motion stopped; otherwise there is nothing to fade from.
+    #[wasm_bindgen(js_name = setFade)]
+    pub fn set_fade(&mut self, weight: f32) {
+        if weight <= 0.0 || !weight.is_finite() {
+            self.fade = None;
+        } else if let Some(f) = &mut self.fade {
+            f.weight = weight.min(1.0);
         }
     }
 
@@ -897,7 +1001,7 @@ impl Renderer {
             self.headroom,
             extended as u32 as f32,
             composited as u32 as f32,
-            0.0,
+            self.fade.as_ref().map_or(0.0, |f| f.weight),
         ];
         ctx.queue
             .write_buffer(&self.blit_bg, 0, bytemuck::cast_slice(&u));
@@ -966,6 +1070,10 @@ impl Renderer {
         state.ground_enabled = self.look.ground;
         state.max_depth = depth_for_frame(frame, self.look.max_depth);
         state.firefly_clamp = self.look.firefly_clamp;
+        // A settling average drops sparkle as it lands (kosm's outlier cap).
+        if !blending {
+            state.set_outlier_cap(OUTLIER_CAP);
+        }
         state.env_intensity = self.look.env_intensity;
         if let Some([zenith, horizon, ground]) = self.look.env {
             state.env_zenith = [zenith[0], zenith[1], zenith[2], 0.0];
@@ -988,7 +1096,7 @@ impl Renderer {
         // Stretch it onto the canvas. A surface that is not ready (hidden
         // tab, mid-resize) skips the blit; the pass still accumulated.
         // Motion blending folds this pass into the history and shows that.
-        let mut shown = &target.bind_group;
+        let mut shown = &target.view;
         if present && self.motion {
             let k = self.taa_latest.unwrap_or(0);
             let bg = match self.studio {
@@ -1114,7 +1222,7 @@ impl Renderer {
             self.prev_poses = poses;
             self.prev_camera = Some((self.eye, self.look_at, self.fov));
             self.taa_latest = Some(1 - k);
-            shown = &target.show[1 - k];
+            shown = &target.history[1 - k];
         }
         if present {
             self.write_blit_uniform(ctx, self.motion && self.taa_latest.is_some());
@@ -1146,8 +1254,31 @@ impl Renderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                let fade = self.fade.as_ref().map_or(&self.no_fade, |f| &f.view);
+                let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("viewer blit"),
+                    layout: &self.blit_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(shown),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: self.blit_bg.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(fade),
+                        },
+                    ],
+                });
                 pass.set_pipeline(&self.blit);
-                pass.set_bind_group(0, shown, &[]);
+                pass.set_bind_group(0, &group, &[]);
                 pass.draw(0..3, 0..1);
             }
             ctx.queue.submit(Some(encoder.finish()));
@@ -1187,74 +1318,38 @@ impl Renderer {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("viewer blit"),
-            layout: &self.blit_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.blit_bg.as_entire_binding(),
-                },
-            ],
-        });
-        let history: Vec<wgpu::TextureView> = (0..2)
+        let history_tex: Vec<wgpu::Texture> = (0..2)
             .map(|_| {
-                ctx.device
-                    .create_texture(&wgpu::TextureDescriptor {
-                        label: Some("viewer taa history"),
-                        size: wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        usage: wgpu::TextureUsages::STORAGE_BINDING
-                            | wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    })
-                    .create_view(&Default::default())
+                ctx.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("viewer taa history"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
             })
             .collect();
-        let show = |k: usize| {
-            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("viewer blit"),
-                layout: &self.blit_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&history[k]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.blit_bg.as_entire_binding(),
-                    },
-                ],
-            })
-        };
-        let show = [show(0), show(1)];
+        let history: Vec<wgpu::TextureView> = history_tex
+            .iter()
+            .map(|t| t.create_view(&Default::default()))
+            .collect();
         let [h0, h1]: [wgpu::TextureView; 2] = history.try_into().expect("two");
         self.taa_latest = None;
+        let history_tex: [wgpu::Texture; 2] = history_tex.try_into().expect("two");
         self.target = Some(Target {
             view,
-            bind_group,
             size: (width, height),
             history: [h0, h1],
-            show,
+            history_tex,
         });
     }
 }
