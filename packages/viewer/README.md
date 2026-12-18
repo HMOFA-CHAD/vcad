@@ -88,17 +88,25 @@ Behaviour worth knowing:
   at the trace's size is upsampled onto the full-size raster frame, each
   trace texel weighted by how much its raster texel looks like the sharp
   pixel, so light does not bleed across an edge (`TRANSFER_WGSL` in
-  `raster.rs`). Its share rises to all of it by 4 samples and it is traced
-  on to 16. Measured on the Pro (light theme, 1920×1600) against the
-  converged picture: the raster frame is off by a visible amount at 14 % of
-  pixels, the lit frame at 3.9 % after 0.5 s, 2.6 % after 1 s, 1.6 % after
-  1.8 s.
+  `raster.rs`). A few-sample trace reads darker than it settles (its first
+  sample at about half brightness, the next few several levels under;
+  measured, not yet traced to its cause inside kosm), so
+  the light's share starts after the first sample and rises to all of it
+  only by 12, by when it is within a few levels; it is traced on to 16.
+  Taking over sooner showed as shading that dipped and came back. Measured
+  on the Pro (1920×1600) as 16 px blocks against the picture 12 full-size
+  samples in: the worst dip below both the raster frame and that picture is
+  5 levels in 255 (20 when the light took over at 4 samples), 3 blocks in
+  750 dip more than 4, the light shows from 0.2 s and every block is within
+  4 levels by 1.2 s. A third of the canvas's size converges sooner but
+  leaves stair-stepped seams at 1:1.
 - **Then the full-size trace refines it.** At the canvas's own resolution,
   in horizontal bands of about 0.4 MP (about 45 ms each, so a drag that
-  starts mid-trace waits for one band, not a frame). Every band is shown as
-  it lands, laid over the lit frame by (samples / 12)^1.5, so the picture
-  slides on rather than stepping. From 12 samples it is the trace alone
-  and `settled` fires; it refines on to 96.
+  starts mid-trace waits for one band, not a frame). Every band from the
+  second sample on is shown as it lands, laid over the lit frame by
+  ((samples − 1) / 11)^1.5, so the picture slides on rather than stepping.
+  From 12 samples it is the trace alone and `settled` fires; it refines on
+  to 96.
 - **The tracer's budget.** On an M-series Mac a pixel-sample costs about
   110 ns whatever the path depth (1 to 6 bounces measured the same), so a
   960×800 frame of one sample is about 84 ms: too slow for motion at any

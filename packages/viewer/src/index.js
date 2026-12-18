@@ -55,10 +55,13 @@ const REFINE_SHOWN_FROM = 8;
 const TILE_PIXELS = 400_000;
 // Before that, the light: a trace at 1/LIGHT_SCALE of the canvas's size
 // (LIGHT_SCALE² times cheaper a sample) shown as light laid onto the sharp
-// raster frame, its share rising to all of it by LIGHT_TAKEOVER samples and
-// traced on to LIGHT_SAMPLES; then the full-size trace refines it.
+// raster frame, traced on to LIGHT_SAMPLES; then the full-size trace refines
+// it. A few-sample trace reads darker than it settles (measured, its cause
+// inside the tracer not yet pinned down), so its share starts after the first sample and rises to
+// all of it only by LIGHT_TAKEOVER samples, when it is within a few levels
+// of the end: a faster takeover shows the shading dip and come back.
 const LIGHT_SCALE = 2;
-const LIGHT_TAKEOVER = 4;
+const LIGHT_TAKEOVER = 12;
 const LIGHT_SAMPLES = 16;
 const REST_TAKEOVER = 12;
 const REST_SAMPLES = 96;
@@ -1093,9 +1096,10 @@ class Viewer {
         const y = this.band * bh;
         const last = this.band === bands - 1;
         const done = this.frame - 1 + (this.band + 1) / bands;
-        this.renderer.setTraceMix(Math.min(1, (done / LIGHT_TAKEOVER) ** 1.5));
+        const share = Math.min(1, Math.max(0, (done - 1) / (LIGHT_TAKEOVER - 1)) ** 1.5);
+        this.renderer.setTraceMix(share);
         this.renderer.setTile(0, y, w, Math.min(bh, h - y));
-        await this.renderer.render(this.frame, true);
+        await this.renderer.render(this.frame, share > 0);
         if (this.dead) return false;
         this.band = last ? 0 : this.band + 1;
         if (this.changed || this.pointer) return true;
@@ -1123,10 +1127,11 @@ class Viewer {
         const last = this.band === bands - 1;
         // Every band is shown as it lands, so the light fills in at the
         // band rate rather than a frame at a time. The bands above this one
-        // hold a sample more than those below: the share goes by the mean.
-        const show = true;
+        // hold a sample more than those below: the share goes by the mean,
+        // and starts after the first sample, which reads darkest.
         const done = this.frame - 1 + (this.band + 1) / bands;
-        const mix = Math.min(1, (done / REST_TAKEOVER) ** 1.5);
+        const mix = Math.min(1, Math.max(0, (done - 1) / (REST_TAKEOVER - 1)) ** 1.5);
+        const show = mix > 0;
         this.renderer.setTraceMix(mix);
         this.renderer.setTile(0, y, w, Math.min(bh, h - y));
         await this.renderer.render(this.frame, show);
