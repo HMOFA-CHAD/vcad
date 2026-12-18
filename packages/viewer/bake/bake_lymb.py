@@ -67,9 +67,11 @@ OVERRIDES = {'skin': [(MATTE_BLACK, {'black'}), (WHITE_PLASTIC, {'white'})],
 # Parts given a material of their own, so a colourway override on the shared one leaves them be: the fork's slot
 # inserts are `joint` in the arm, but stay dark on the white colourway (they start as the arm's own `joint` value).
 RENAME = {'ls_insert_': ('joint', 'insert')}
-# Moulded grain, the viewer's raster tier (a material row's eighth float): a fine spark-eroded texture on the
-# moulded shells (Cam, 2026-12-18: "a little texture to the finish"), 1 = the shader's full grain.
-GRAIN = {'skin': 1.0, 'drum': 1.0, 'joint': 1.0, 'puck': 1.0}
+# Surface grain, the viewer's raster tier (a material row's eighth float, 1 = the shader's full grain). None on
+# the arm: the shells are vapour-smoothed MJF PA12, no visible texture; the drums turned and anodised, not blasted
+# (lymb's finish table, LYMB-SKIN-DFM.md, 2026-12-18; Cam: "bead blasted isn't right"). Only raw prints are
+# grained, and their 0.1 mm grain is below a pixel here.
+GRAIN = {}
 # Comparison variants, baked as extra colourways "<colourway>~<variant>" when listed: b = cap rings in the accent
 # orange (now the default), split = satin drums, bead-blast links/base, one colour.
 VARIANTS = ()           # none baked now: Cam picked accent B + single finish (2026-12-18); was ('b', 'split', 'b+split')
