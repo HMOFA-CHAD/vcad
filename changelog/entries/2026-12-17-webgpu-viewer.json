@@ -1,0 +1,15 @@
+{
+  "id": "2026-12-17-webgpu-viewer",
+  "version": "0.11.0",
+  "date": "2026-12-17",
+  "category": "feat",
+  "title": "@vcad/viewer: the path tracer in a browser",
+  "summary": "A WebGPU viewer that path-traces a baked, jointed scene: orbit, pose, swap colourways and tools, play a motion loop, drag the arm (IK), and a studio look shared with a stills renderer.",
+  "features": [
+    "rendering",
+    "raytrace",
+    "gpu",
+    "webgpu"
+  ],
+  "mcpTools": []
+}

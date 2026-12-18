@@ -1,0 +1,1564 @@
+// @vcad/viewer: vcad's WebGPU path tracer in a canvas.
+//
+// A baked scene (scene.json + two gzip'd slabs, see ../README.md) is traced
+// by kosm-render's GPU tier compiled to wasm. There is no CAD kernel here:
+// posing a joint, swapping a tool and changing a colourway are each a
+// partial write of a few hundred bytes into buffers already on the GPU.
+//
+// `glue` is the wasm-bindgen module, inlined above this file by
+// scripts/build.mjs so the whole viewer ships as viewer.js + viewer_bg.wasm.
+
+/* global glue */
+
+const DEG = Math.PI / 180;
+
+// Samples per pixel the quick settle is accumulated to: only a bridge to
+// the refine, which is sharper and is shown from REFINE_SHOWN_FROM.
+const SETTLE_SAMPLES = 16;
+// How long after the last change (and with the pointer up) settling starts.
+const SETTLE_DELAY_MS = 100;
+// Full-resolution passes traced before the first one is shown: the draft
+// stays on screen rather than flashing to a 1-sample image.
+const SETTLE_HIDDEN_PASSES = 4;
+// While the pointer is held still, the draft keeps accumulating up to this.
+const DRAFT_SAMPLES = 12;
+const DRAFT_BURST = 4; // samples in a draft frame when no pointer is down
+// While things move each frame shown is traced fresh from this many samples
+// and denoised on its own: nothing is carried from frame to frame, so
+// nothing trails.
+const MOVING_SAMPLES = 2;
+// What a draft pass should cost, and what settling should cost in all.
+const DRAFT_BUDGET_MS = 26;
+const SETTLE_BUDGET_MS = 600;
+const SETTLE_TICK_MS = 48; // how long a batch of settle passes may hold the queue
+const MIN_DRAFT_PIXELS = 30_000;
+const MIN_SETTLE_PIXELS = 110_000;
+const MAX_SETTLE_PIXELS = 700_000;
+// Later passes trace deeper paths than the first; measured, not derived.
+const SETTLE_COST_OVER_DRAFT = 1.7;
+// Refine: once settled, the picture is traced again nearer the canvas's own
+// resolution (the settle is sized for speed and stretched), hidden until it
+// has as many samples as the settle had, then shown as it goes on to
+// REFINE_SAMPLES. Its size is the largest whose one pass costs about
+// REFINE_PASS_MS, so an interaction never waits on more than that.
+const REFINE_SAMPLES = 256;
+const REFINE_PASS_MS = 200;
+// The refine replaces the settle once it has this many samples: with every
+// frame denoised, a sharper picture at 8 beats a softer one at 16.
+const REFINE_SHOWN_FROM = 8;
+// With the raster tier drawing motion, the tracer works only at rest, at
+// the canvas's own size, in bands of about this many pixels: a band is a
+// short pass, so a drag that starts mid-frame waits for one band, not a
+// frame. Every whole frame is shown, laid over the raster frame it replaces
+// by (samples / REST_TAKEOVER)^1.5, so the picture slides from one to the
+// other as samples land instead of cutting; it stops at REST_SAMPLES.
+const TILE_PIXELS = 400_000;
+// Before that, the light: a trace at 1/LIGHT_SCALE of the canvas's size
+// (LIGHT_SCALE² times cheaper a sample) shown as light laid onto the sharp
+// raster frame, traced on to LIGHT_SAMPLES; then the full-size trace refines
+// it. Its share starts after the first sample, which reads dark however it
+// is filtered, and rises to all of it by LIGHT_TAKEOVER samples, by when it
+// is within a level or two of where it settles.
+const LIGHT_SCALE = 2;
+const LIGHT_TAKEOVER = 4;
+const LIGHT_SAMPLES = 8;
+const REST_TAKEOVER = 6;
+const REST_SAMPLES = 96;
+const ORBIT_DEG_PER_PX = 0.35;
+
+// ---------------------------------------------------------------- boot
+
+let boot = null;
+let lost = null;
+const live = new Set();
+
+function ensure() {
+  if (lost) return Promise.reject(new Error(lost));
+  if (!boot) {
+    boot = (async () => {
+      if (typeof navigator === 'undefined' || !navigator.gpu) {
+        throw new Error('WebGPU is not available in this browser');
+      }
+      await glue.default({ module_or_path: new URL('viewer_bg.wasm', import.meta.url) });
+      glue.setErrorHandler((kind, message) => {
+        if (kind === 'lost') lost = `the GPU device was lost (${message})`;
+        for (const v of [...live]) v._fail(new Error(kind === 'lost' ? lost : `GPU error: ${message}`));
+      });
+      await glue.init();
+    })();
+    // A failed boot is not cached: the page may retry (e.g. after the user
+    // enables hardware acceleration), and init() is safe to call again.
+    boot.catch(() => {
+      boot = null;
+    });
+  }
+  return boot;
+}
+
+/** True only if WebGPU is there and an adapter and a device come up. */
+export async function supported() {
+  try {
+    await ensure();
+    return !lost;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------- loading
+
+async function fetchBytes(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  let bytes = new Uint8Array(await res.arrayBuffer());
+  // The slabs are stored gzip'd and decoded here, because a static host
+  // does not compress application/octet-stream. If a server already decoded
+  // them (Content-Encoding), the magic is gone and this is skipped.
+  if (bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  return bytes;
+}
+
+// Undo the bake's byte shuffle: byte plane b of every `stride`-byte record
+// was stored together, which is what makes float records compress.
+function unshuffle(bytes, stride) {
+  const n = bytes.length / stride;
+  const out = new Uint8Array(bytes.length);
+  for (let b = 0; b < stride; b++) {
+    const plane = b * n;
+    for (let i = 0, o = b; i < n; i++, o += stride) out[o] = bytes[plane + i];
+  }
+  return out;
+}
+
+async function fetchChunk(base, part) {
+  let bytes = await fetchBytes(new URL(part.url, base));
+  if (part.filter === 'shuffle') bytes = unshuffle(bytes, part.stride);
+  if (bytes.length !== part.bytes) {
+    throw new Error(`${part.url}: ${bytes.length} bytes, expected ${part.bytes}`);
+  }
+  return bytes;
+}
+
+async function fetchScene(url) {
+  const base = new URL(url, document.baseURI);
+  const res = await fetch(base);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  const manifest = await res.json();
+  if (manifest.format !== 'vcad-viewer-scene' || manifest.version !== 1) {
+    throw new Error(`${url}: not a vcad-viewer-scene v1 manifest`);
+  }
+  return { base, manifest };
+}
+
+// The studio look's themes, numbered as the wasm takes them.
+const STUDIO_THEMES = { dark: 1, light: 2 };
+// Panel strength per theme, against the Blender match (1). Half keeps a dark colourway dark and a white one
+// shaded rather than pressed flat against white; the dark page goes lower again, a night shot.
+const STUDIO_EXPOSURE = { dark: 0.3, light: 0.5 };
+// Set dressing the studio look leaves out: the desk, anything not on the arm and not a tool.
+const isSet = (n) => n.name === 'desk';
+
+// ---------------------------------------------------------------- kinematics
+//
+// The rig on the CPU side too: the wasm poses the instances, this answers
+// "where is the tool" and "which angles put it there". Rigid motions are
+// { r: row-major 3x3 as 9 numbers, t: [x, y, z] }, millimetres.
+
+const IDENT = { r: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] };
+
+const IK_MAX_STEP = 3 * (Math.PI / 180); // the most a joint turns per drag event
+const IK_YAW_WEIGHT = 60; // mm/rad: the bearing pull (see ik)
+const IK_REACH_OK = 120; // mm/rad: below this the arm is near a singular pose and the IK damps harder
+
+function aboutAxis(axis, origin, angle) {
+  const len = Math.hypot(axis[0], axis[1], axis[2]);
+  if (!len || !angle) return IDENT;
+  const [x, y, z] = axis.map((v) => v / len);
+  const s = Math.sin(angle);
+  const c = Math.cos(angle);
+  const k = 1 - c;
+  const r = [c + x * x * k, x * y * k - z * s, x * z * k + y * s, y * x * k + z * s, c + y * y * k, y * z * k - x * s, z * x * k - y * s, z * y * k + x * s, c + z * z * k];
+  const ro = mulVec(r, origin);
+  return { r, t: [origin[0] - ro[0], origin[1] - ro[1], origin[2] - ro[2]] };
+}
+
+function mulVec(r, v) {
+  return [r[0] * v[0] + r[1] * v[1] + r[2] * v[2], r[3] * v[0] + r[4] * v[1] + r[5] * v[2], r[6] * v[0] + r[7] * v[1] + r[8] * v[2]];
+}
+
+// a after b: p -> a(b(p))
+function after(a, b) {
+  const r = new Array(9);
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) r[i * 3 + j] = a.r[i * 3] * b.r[j] + a.r[i * 3 + 1] * b.r[3 + j] + a.r[i * 3 + 2] * b.r[6 + j];
+  const t = mulVec(a.r, b.t);
+  return { r, t: [t[0] + a.t[0], t[1] + a.t[1], t[2] + a.t[2]] };
+}
+
+const apply = (m, p) => {
+  const v = mulVec(m.r, p);
+  return [v[0] + m.t[0], v[1] + m.t[1], v[2] + m.t[2]];
+};
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const scale = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => scale(a, 1 / (Math.hypot(a[0], a[1], a[2]) || 1));
+
+// Solve the small symmetric positive system A x = b (Gaussian elimination, A is n x n row-major).
+function solve(A, b, n) {
+  const M = A.slice();
+  const x = b.slice();
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r * n + c]) > Math.abs(M[p * n + c])) p = r;
+    if (p !== c) {
+      for (let k = 0; k < n; k++) [M[c * n + k], M[p * n + k]] = [M[p * n + k], M[c * n + k]];
+      [x[c], x[p]] = [x[p], x[c]];
+    }
+    const d = M[c * n + c] || 1e-12;
+    for (let r = c + 1; r < n; r++) {
+      const f = M[r * n + c] / d;
+      if (!f) continue;
+      for (let k = c; k < n; k++) M[r * n + k] -= f * M[c * n + k];
+      x[r] -= f * x[c];
+    }
+  }
+  for (let c = n - 1; c >= 0; c--) {
+    let v = x[c];
+    for (let k = c + 1; k < n; k++) v -= M[c * n + k] * x[k];
+    x[c] = v / (M[c * n + c] || 1e-12);
+  }
+  return x;
+}
+
+class Kinematics {
+  constructor(manifest) {
+    this.links = manifest.links.map((l) => ({
+      parent: l.parent ?? -1,
+      axis: l.axis ?? [0, 0, 0],
+      origin: l.origin,
+      lo: (l.range?.[0] ?? 0) * DEG,
+      hi: (l.range?.[1] ?? 0) * DEG,
+    }));
+    this.q = new Array(this.links.length).fill(0);
+    this.mount = manifest.mount; // { link, origin, rotation }
+    this.reach = 40; // mm from the mount face out along the tool to the point that is grabbed
+    // Joints the hand moves: every actuated one but the last (the tool's own roll).
+    const joints = manifest.joints.map((j) => j.link);
+    this.ikJoints = joints.filter((k) => k !== this.mount?.link);
+    // The home pose: where the scene was baked.
+    this.home = Object.fromEntries(manifest.joints.map((j) => [j.link, (j.value ?? 0) * DEG]));
+  }
+
+  clamp(k, v) {
+    const l = this.links[k];
+    return l.lo === l.hi ? v : Math.min(l.hi, Math.max(l.lo, v));
+  }
+
+  fk(q = this.q) {
+    const out = [];
+    this.links.forEach((l, i) => {
+      const local = aboutAxis(l.axis, l.origin, q[i]);
+      out.push(l.parent < 0 ? local : after(out[l.parent], local));
+    });
+    return out;
+  }
+
+  // The grab point and the tool's axis (unit, pointing out of the flange), world frame.
+  tool(q = this.q) {
+    if (!this.mount) return null;
+    const m = this.fk(q)[this.mount.link];
+    // The tool hangs along the mount's -Z: (0, 0, -1) through the mount rotation, i.e. its third column negated.
+    const R = this.mount.rotation;
+    const local = [-R[0][2], -R[1][2], -R[2][2]];
+    const o = this.mount.origin;
+    const tipRest = add(o, scale(local, this.reach));
+    const p = apply(m, tipRest);
+    const a = norm(sub(apply(m, add(o, local)), apply(m, o)));
+    return { p, a };
+  }
+
+  // Damped least squares toward `target` (mm), the tool's axis drawn toward `axis` and every joint
+  // drawn softly toward the home pose, so a drag gives a natural arm rather than any arm that reaches.
+  // Continuous by construction, singular poses included (the tool passing over the base, the arm at full
+  // stretch, the wrist lined up): seeded from the angles now and drawn toward them, damping that rises as
+  // the arm loses a direction of motion, and no joint moving more than `maxStep` per call. Where the
+  // target needs a flip the tool lags behind the hand instead of the arm jumping. Returns the new angles
+  // (clamped), not applied.
+  ik(target, { iterations = 8, lambda = 30, axisWeight = 120, postureWeight = 10, stayWeight = 40, maxStep = IK_MAX_STEP, axis = [0, 0, -1] } = {}) {
+    const q0 = this.q.slice();
+    const q = q0.slice();
+    const J = this.ikJoints;
+    const n = J.length;
+    // Over the base the tool's position no longer says which way to turn the base joint (its gradient
+    // vanishes on the axis): a soft pull of the tool's bearing round the vertical axis toward the target's
+    // swings the arm round, a few degrees a step, instead of leaving it stuck on the near side.
+    const [ox, oy] = this.links[J[0]]?.origin ?? [0, 0, 0];
+    const bearing = (p) => Math.atan2(p[1] - oy, p[0] - ox);
+    const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+    const far = Math.hypot(target[0] - ox, target[1] - oy);
+    const yawW = IK_YAW_WEIGHT * Math.min(1, far / 80);
+    const err = (qq) => {
+      const t = this.tool(qq);
+      const e = sub(target, t.p);
+      const ea = scale(sub(axis, t.a), axisWeight);
+      return [
+        ...e,
+        ...ea,
+        yawW * wrap(bearing(target) - bearing(t.p)),
+        ...J.map((k) => postureWeight * (this.home[k] - qq[k])),
+        ...J.map((k) => stayWeight * (q0[k] - qq[k])),
+      ];
+    };
+    const m = 7 + 2 * n;
+    for (let it = 0; it < iterations; it++) {
+      const e0 = err(q);
+      if (Math.hypot(e0[0], e0[1], e0[2]) < 0.5) break;
+      // Numerical Jacobian of the error: column k = d(err)/dq_k (negated: err = target - f).
+      const h = 1e-4;
+      const cols = J.map((k) => {
+        const qq = q.slice();
+        qq[k] += h;
+        const e1 = err(qq);
+        return e1.map((v, i) => -(v - e0[i]) / h);
+      });
+      // How well the arm can still move the tool in every direction: the position rows' J J^T, its
+      // determinant's cube root (mm per radian), small near a singular pose. Damp harder there.
+      const P = [0, 1, 2].map((r) => [0, 1, 2].map((c) => cols.reduce((v, col) => v + col[r] * col[c], 0)));
+      const det = P[0][0] * (P[1][1] * P[2][2] - P[1][2] * P[2][1]) - P[0][1] * (P[1][0] * P[2][2] - P[1][2] * P[2][0]) + P[0][2] * (P[1][0] * P[2][1] - P[1][1] * P[2][0]);
+      const reach = Math.cbrt(Math.sqrt(Math.max(det, 0)));
+      const lam = lambda * (1 + 3 * Math.max(0, 1 - reach / IK_REACH_OK));
+      // dq = (J^T J + l^2 I)^-1 J^T e, with J m x n.
+      const A = new Array(n * n).fill(0);
+      const b = new Array(n).fill(0);
+      for (let a = 0; a < n; a++) {
+        for (let c = 0; c < n; c++) {
+          let v = 0;
+          for (let i = 0; i < m; i++) v += cols[a][i] * cols[c][i];
+          A[a * n + c] = v + (a === c ? lam * lam : 0);
+        }
+        for (let i = 0; i < m; i++) b[a] += cols[a][i] * e0[i];
+      }
+      const dq = solve(A, b, n);
+      J.forEach((k, c) => {
+        let d = dq[c];
+        d = Math.max(-0.12, Math.min(0.12, d));
+        q[k] = this.clamp(k, q[k] + d);
+      });
+    }
+    // No joint moves more than maxStep in one call, whatever the solve asked for.
+    for (const k of J) q[k] = this.clamp(k, q0[k] + Math.max(-maxStep, Math.min(maxStep, q[k] - q0[k])));
+    return q;
+  }
+}
+
+// ---------------------------------------------------------------- motions
+//
+// A motion is a loop of poses, joint name -> degrees as offsets from the
+// baked pose; the arm eases from one to the next at an unhurried pace and
+// holds each long enough for the picture to settle sharp.
+
+const MOTIONS = {
+  // The default stage loop: look around the desk, reach, come home.
+  showcase: [
+    {},
+    { J1: 30, J2: -8, J4: -12, J6: 18 },
+    { J1: 50, J2: 12, J4: -30, J6: 10 },
+    { J1: -20, J2: -10, J4: 8, J6: -10 },
+    { J1: -45, J2: 15, J4: -25, J6: 20 },
+  ],
+};
+const MOVE_DEG_PER_S = 38; // the fastest joint's speed through a move
+const MIN_MOVE_MS = 1400;
+const HOLD_MS = 6000; // the most a pose is held; it moves on sooner once the picture has settled
+const HOLD_AFTER_SETTLE_MS = 1500;
+const RESUME_MS = 3000; // after a hand lets go, before the loop picks up again
+const FIT_EASE_OUT_MS = 70; // 'product' fit: time constant backing off (the arm reaching out)
+const FIT_EASE_IN_MS = 320; // and closing in
+const GRAB_RADIUS_PX = 56; // how close to the tool a press grabs it (CSS px)
+
+const ease = (t) => 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, t)));
+
+// ---------------------------------------------------------------- viewer
+
+class Viewer {
+  constructor(canvas, opts) {
+    this.canvas = canvas;
+    this.orbit = opts.orbit !== false;
+    this.listeners = { ready: new Set(), settled: new Set(), error: new Set(), interact: new Set(), grab: new Set(), release: new Set() };
+    this.isReady = false; // a frame of the current scene is on the canvas
+    this.dead = false;
+    this.renderer = null;
+    this.scene = null; // { base, manifest, tools: Map(id -> 'loading' | 'ready') }
+    this.colorway = opts.colorway ?? null;
+    // A comparison variant baked beside each colourway as "<colourway>~<variant>" (the scene's `variants`).
+    // `?variant=` on the page picks one too, so a page that embeds the viewer can be compared without changing it.
+    this.variant = opts.variant ?? (typeof location !== 'undefined' ? new URLSearchParams(location.search).get('variant') : null);
+    this.tool = opts.tool ?? null;
+    this.wanted = this.tool; // the last tool asked for, shown or still loading
+    this.view = null; // { azimuth, elevation } in degrees
+    this.loadToken = 0;
+    this.toolToken = 0;
+
+    // The render loop's state.
+    this.phase = 'idle'; // 'draft' | 'settle' | 'refine' | 'idle'
+    this.frame = 0;
+    this.changed = false;
+    this.lastChange = 0;
+    this.running = false;
+    this.pointer = null;
+    this.motion = false; // frames shown are being blended
+    this.timer = 0;
+    this.msPerPixel = 0; // smoothed cost of one draft pass, per pixel
+    this.passes = 0;
+    this.batch = 1; // settle passes per tick
+    this.renderSize = [0, 0];
+    this.settleStart = 0;
+    this.stats = { draftMs: 0, draftSize: [0, 0], settleMs: 0, settleSize: [0, 0], samples: 0 };
+
+    // Stage behaviour: a motion loop the arm plays on its own, and a hand that can grab the tool.
+    this.grabbable = !!opts.grab;
+    // Framing: 'scene' (the scene's camera, backing off on a narrow canvas) or 'product' (the arm, its tool and the
+    // showcase loop's reach fitted to the canvas whatever its shape, `fitMargin` of it left clear on each side).
+    this.fit = opts.fit === 'product' ? 'product' : 'scene';
+    this.fitMargin = opts.fitMargin ?? 0.06;
+    this._fitCur = null; // the framing drawn: { target, d }, easing toward the pose's
+    // The studio look: the product on the page colour, rig turning with the camera, shadow-only floor.
+    this.studio = STUDIO_THEMES[opts.studio] ? opts.studio : null;
+    // A number for every theme, or omitted for each theme's own (STUDIO_EXPOSURE).
+    this.studioExposure = opts.studioExposure ?? null;
+    // HDR: on an extended-range display, an rgba16float canvas whose
+    // highlights reach past SDR white (`hdr: false` keeps SDR, a number sets
+    // the headroom; 'auto' asks the display).
+    const hdrWanted = opts.hdr ?? 'auto';
+    const highRange = typeof matchMedia === 'function' && matchMedia('(dynamic-range: high)').matches;
+    this.hdrHeadroom = hdrWanted === false ? 0
+      : typeof hdrWanted === 'number' ? hdrWanted
+      : highRange ? 2 : 0;
+    // Still frames are denoised edge-aware before they are shown (`denoise: false` shows the bare average).
+    this.denoise = opts.denoise !== false;
+    // Frames are rasterized at the canvas's own resolution, moving or not:
+    // a still picture is the last moving frame, so nothing changes when
+    // things stop. `trace: true` has the tracer take over at rest;
+    // `raster: false` traces motion too.
+    this.raster = opts.raster !== false;
+    this.trace = !this.raster || opts.trace === true;
+    this.kin = null; // Kinematics for the current scene
+    this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
+    this.hand = null; // { id, plane point, offset } while the tool is held
+    this.cam = null; // { eye, f, r, u, tan, aspect } as last applied
+    this.interacted = false;
+    this._saved = { touchAction: canvas.style.touchAction, cursor: canvas.style.cursor };
+    this._onDown = (e) => this._pointerDown(e);
+    this._onMove = (e) => this._pointerMove(e);
+    this._onUp = (e) => this._pointerUp(e);
+    if (this.orbit) {
+      // Horizontal drags orbit; vertical touch drags still scroll the page.
+      canvas.style.touchAction = 'pan-y';
+      canvas.style.cursor = 'grab';
+      canvas.addEventListener('pointerdown', this._onDown);
+      canvas.addEventListener('pointermove', this._onMove);
+      canvas.addEventListener('pointerup', this._onUp);
+      canvas.addEventListener('pointercancel', this._onUp);
+    }
+    // A touch that starts on the tool must not scroll the page: only a non-passive touchstart can stop that.
+    this._onTouch = (e) => {
+      const t = e.touches[0];
+      if (t && e.touches.length === 1 && this._hitsTool(t.clientX, t.clientY)) e.preventDefault();
+    };
+    if (this.grabbable) canvas.addEventListener('touchstart', this._onTouch, { passive: false });
+    // The motion loop only runs while the canvas can be seen.
+    this.onscreen = true;
+    if (typeof IntersectionObserver !== 'undefined') {
+      this._io = new IntersectionObserver((es) => (this.onscreen = es[es.length - 1].isIntersecting));
+      this._io.observe(canvas);
+    }
+    this._observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => this.resize());
+    this._observer?.observe(canvas);
+  }
+
+  // ---- events
+
+  emit(type, payload) {
+    for (const fn of [...this.listeners[type]]) {
+      try {
+        fn(payload);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+  }
+
+  // A problem the viewer survives (a tool that would not load): say so and carry on.
+  _warn(error) {
+    error.fatal = false;
+    this.emit('error', error);
+  }
+
+  // The end of this viewer: stop, blank the canvas, say why. Never throws.
+  _fail(error) {
+    if (this.dead) return;
+    error.fatal = true;
+    this._teardown();
+    this.emit('error', error);
+  }
+
+  _teardown() {
+    this.dead = true;
+    live.delete(this);
+    clearTimeout(this.timer);
+    const c = this.canvas;
+    c.removeEventListener('pointerdown', this._onDown);
+    c.removeEventListener('pointermove', this._onMove);
+    c.removeEventListener('pointerup', this._onUp);
+    c.removeEventListener('pointercancel', this._onUp);
+    c.removeEventListener('touchstart', this._onTouch);
+    this._io?.disconnect();
+    cancelAnimationFrame(this._playRaf);
+    c.style.touchAction = this._saved.touchAction;
+    c.style.cursor = this._saved.cursor;
+    this._observer?.disconnect();
+    try {
+      this.renderer?.free();
+    } catch {
+      /* the device may already be gone */
+    }
+    this.renderer = null;
+    // Resizing a canvas drops its drawing buffer: this is what blanks it.
+    try {
+      c.width = c.width; // eslint-disable-line no-self-assign
+    } catch {
+      /* nothing to blank */
+    }
+  }
+
+  // ---- scenes
+
+  async load(url) {
+    const token = ++this.loadToken;
+    const { base, manifest } = await fetchScene(url);
+    const tool = this._toolFor(manifest, this.wanted);
+    const [nodes, triangles, chunk] = await Promise.all([
+      fetchChunk(base, manifest.slabs.nodes),
+      fetchChunk(base, manifest.slabs.triangles),
+      tool ? this._fetchTool(base, manifest.tools[tool]) : null,
+    ]);
+    if (this.dead || token !== this.loadToken) return false;
+
+    if (!this.renderer) {
+      const format = this.hdrHeadroom > 1 ? 'rgba16float' : navigator.gpu.getPreferredCanvasFormat();
+      this.renderer = new glue.Renderer(this.canvas, format);
+      this.renderer.setHdr(Math.max(this.hdrHeadroom, 1));
+      this.renderer.setDenoise(this.denoise);
+      this._sizeCanvas();
+    }
+    // The slabs at their allocated size: what was baked, then room for tools.
+    const full = (bytes, capacity) => {
+      const out = new Uint8Array(capacity);
+      out.set(bytes);
+      return out;
+    };
+    const links = new Float32Array(manifest.links.length * 9);
+    manifest.links.forEach((l, i) => {
+      const [lo, hi] = l.range ?? [0, 0];
+      links.set([l.parent ?? -1, ...(l.axis ?? [0, 0, 0]), ...l.origin, lo * DEG, hi * DEG], i * 9);
+    });
+    const instances = new Float32Array(manifest.instances.length * 9);
+    manifest.instances.forEach((n, i) => {
+      instances.set([n.link ?? -1, n.root, ...n.bounds[0], ...n.bounds[1], 0], i * 9);
+    });
+    const ways = Object.keys(manifest.colorways);
+    const perWay = manifest.materials.length;
+    const materials = new Float32Array(ways.length * perWay * 8);
+    ways.forEach((id, w) => {
+      manifest.colorways[id].forEach((m, k) => materials.set(m, (w * perWay + k) * 8));
+    });
+    const look = manifest.look ?? {};
+    const lights = new Float32Array((look.lights ?? []).flatMap((l) => [...l.center, ...l.u, ...l.v, ...l.emission]));
+    const [w, h] = this._draftSize(DRAFT_BURST);
+    this.renderer.loadScene(
+      full(nodes, manifest.slabs.nodes.capacity),
+      full(triangles, manifest.slabs.triangles.capacity),
+      links,
+      instances,
+      materials,
+      lights,
+      w,
+      h,
+    );
+    this.renderSize = [w, h];
+    this.renderer.setLook(look.theme ?? 1, look.background ?? 0, !!look.ground, look.maxDepth ?? 6, look.fireflyClamp ?? 12);
+    const env = look.environment;
+    if (env) this.renderer.setEnvironment(new Float32Array([...env.zenith, ...env.horizon, ...env.ground]), env.intensity);
+
+    this.scene = { base, manifest, tools: new Map() };
+    this.isReady = false;
+    if (tool) {
+      this._writeTool(manifest.tools[tool], chunk);
+      this.scene.tools.set(tool, 'ready');
+    }
+    this.tool = tool;
+    this._showTool();
+    this._applyStudio();
+    if (!(this.colorway in manifest.colorways)) this.colorway = manifest.defaultColorway ?? ways[0];
+    this.renderer.setMaterialBase(ways.indexOf(this._way()) * perWay);
+    this.kin = new Kinematics(manifest);
+    this._fitCur = null;
+    // A move or a hand from the old rig means nothing on this one.
+    this.hand = null;
+    if (this.player) this.player.from = null;
+    for (const j of manifest.joints) this.kin.q[j.link] = this.renderer.setAngle(j.link, (j.value ?? 0) * DEG);
+    this._reach();
+    // The camera's direction is the viewer's, kept across scenes; where it
+    // looks and from how far is the scene's.
+    const cam = manifest.camera;
+    this.view ??= { azimuth: cam.azimuth, elevation: cam.elevation };
+    this._clampView();
+    this._invalidate();
+    return true;
+  }
+
+  // The tool to show in `manifest` when `wanted` was asked for.
+  _toolFor(manifest, wanted) {
+    return wanted != null && manifest.tools && wanted in manifest.tools ? wanted : null;
+  }
+
+  async _fetchTool(base, tool) {
+    const [nodes, triangles] = await Promise.all([fetchChunk(base, tool.nodes), fetchChunk(base, tool.triangles)]);
+    return { nodes, triangles };
+  }
+
+  _writeTool(tool, chunk) {
+    this.renderer.writeChunk(false, tool.nodes.offset, chunk.nodes);
+    this.renderer.writeChunk(true, tool.triangles.offset, chunk.triangles);
+  }
+
+  // Exactly one end-of-arm instance is visible: the active tool's, or the
+  // bare flange when there is none.
+  _showTool() {
+    this.scene.manifest.instances.forEach((n, i) => {
+      const on = n.tool === undefined ? !(this.studio && isSet(n)) : n.tool === (this.tool ?? null);
+      this.renderer.setVisible(i, on);
+    });
+  }
+
+  // The studio rig, sized and centred for this scene: on the product's bbox centre, scaled by its
+  // rest bounds (not its pose, so the lights hold still while the arm moves).
+  _applyStudio() {
+    const m = this.scene.manifest;
+    if (!this.studio) return void this.renderer.setStudio(0, 0, 0, 0, 1, 1000, 1);
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (const n of m.instances) {
+      if (isSet(n) || (n.tool !== undefined && n.tool !== (this.tool ?? null))) continue;
+      if (this.tool && n.name === 'bare') continue; // the bare flange is under the tool
+      for (let k = 0; k < 3; k++) {
+        lo[k] = Math.min(lo[k], n.bounds[0][k]);
+        hi[k] = Math.max(hi[k], n.bounds[1][k]);
+      }
+    }
+    const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+    const perMetre = { mm: 1000, cm: 100, m: 1 }[m.units] ?? 1000;
+    // On the product's centre, as the Blender studio does, not the camera target.
+    const [cx, cy, cz] = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
+    this.renderer.setStudio(STUDIO_THEMES[this.studio], cx, cy, cz, diag, perMetre, this.studioExposure ?? STUDIO_EXPOSURE[this.studio]);
+  }
+
+  setStudio(theme) {
+    if (this.dead || !this.scene) return;
+    this.studio = STUDIO_THEMES[theme] ? theme : null;
+    this._showTool();
+    this._applyStudio();
+    this._invalidate();
+  }
+
+  // ---- the contract
+
+  /** The material table drawn: the colourway's variant when the scene bakes one, else the colourway itself. */
+  _way() {
+    const v = `${this.colorway}~${this.variant}`;
+    return this.variant && v in this.scene.manifest.colorways ? v : this.colorway;
+  }
+
+  _applyColorway() {
+    const ways = Object.keys(this.scene.manifest.colorways);
+    this.renderer.setMaterialBase(ways.indexOf(this._way()) * this.scene.manifest.materials.length);
+    this._invalidate();
+  }
+
+  setColorway(id) {
+    if (this.dead || !this.scene) return;
+    if (!(id in this.scene.manifest.colorways)) return console.warn(`[vcad-viewer] this scene has no colourway "${id}"`);
+    this.colorway = id;
+    this._applyColorway();
+  }
+
+  /**
+   * A material's surface finish in the raster tier (the tracer ignores it):
+   * positive a moulded grain (1 full), negative turned, its highlight drawn
+   * out across grooves round the nearest joint axis (-1 full), 0 smooth.
+   * Applies to `colorway` (an id, or a list), or every colourway when
+   * left out. Returns the finish now set in the shown colourway.
+   */
+  setFinish(material, value, colorway) {
+    if (this.dead || !this.scene) return;
+    const { manifest } = this.scene;
+    const k = manifest.materials.indexOf(material);
+    if (k < 0) return console.warn(`[vcad-viewer] this scene has no material "${material}"`);
+    const ways = Object.keys(manifest.colorways);
+    const want = colorway == null ? ways : [colorway].flat();
+    const finish = Math.max(-2, Math.min(2, Number(value) || 0));
+    for (const id of want) {
+      const w = ways.indexOf(id);
+      if (w < 0) {
+        console.warn(`[vcad-viewer] this scene has no colourway "${id}"`);
+        continue;
+      }
+      manifest.colorways[id][k][7] = finish;
+      this.renderer.setFinish(w * manifest.materials.length + k, finish);
+    }
+    this._invalidate();
+    return this.getFinish(material);
+  }
+
+  /** A material's finish in the shown colourway (see setFinish). */
+  getFinish(material) {
+    const m = this.scene?.manifest;
+    const k = m ? m.materials.indexOf(material) : -1;
+    return k < 0 ? undefined : (m.colorways[this._way()][k][7] ?? 0);
+  }
+
+  setVariant(id) {
+    if (this.dead || !this.scene) return;
+    this.variant = id || null;
+    this._applyColorway();
+  }
+
+  async setTool(id) {
+    if (this.dead || !this.scene) return;
+    const scene = this.scene;
+    id = id ?? null;
+    if (id !== null && !(scene.manifest.tools && id in scene.manifest.tools)) {
+      return console.warn(`[vcad-viewer] this scene has no tool "${id}"`);
+    }
+    const token = ++this.toolToken;
+    this.wanted = id;
+    if (id !== null && scene.tools.get(id) !== 'ready') {
+      try {
+        const chunk = await this._fetchTool(scene.base, scene.manifest.tools[id]);
+        if (this.dead || this.scene !== scene) return;
+        this._writeTool(scene.manifest.tools[id], chunk);
+        scene.tools.set(id, 'ready');
+      } catch (e) {
+        if (!this.dead) this._warn(e instanceof Error ? e : new Error(String(e)));
+        return;
+      }
+      if (token !== this.toolToken) return; // a later setTool won
+    }
+    this.tool = id;
+    this._fitKick();
+    this._showTool();
+    this._applyStudio();
+    this._reach();
+    this._invalidate();
+  }
+
+  // How far out along the tool the grab point sits: most of the way to the shown tool's tip.
+  _reach() {
+    const k = this.kin;
+    if (!k?.mount) return;
+    const inst = this.scene.manifest.instances.find((n) => n.tool !== undefined && n.tool === (this.tool ?? null));
+    if (!inst) return void (k.reach = 40);
+    // Bounds are in the rest frame; the tool runs out along the mount's -Z (rest +x for these arms).
+    const R = k.mount.rotation;
+    const dir = [-R[0][2], -R[1][2], -R[2][2]];
+    const o = k.mount.origin;
+    const far = Math.max(...[0, 1].flatMap((i) => [0, 1].flatMap((j) => [0, 1].map((l) => {
+      const p = [inst.bounds[i][0], inst.bounds[j][1], inst.bounds[l][2]];
+      return dot(sub(p, o), dir);
+    }))));
+    k.reach = Math.max(30, far * 0.8);
+  }
+
+  _setAngles(q) {
+    q.forEach((v, k) => {
+      if (v !== this.kin.q[k]) this.kin.q[k] = this.renderer.setAngle(k, v);
+    });
+    this._fitKick();
+  }
+
+  async loadScene(url) {
+    if (this.dead) return false;
+    try {
+      return await this.load(url);
+    } catch (e) {
+      if (!this.dead) this._warn(e instanceof Error ? e : new Error(String(e)));
+      return false;
+    }
+  }
+
+  setView(azimuthDeg, elevationDeg) {
+    if (this.dead || !this.view) return;
+    if (Number.isFinite(azimuthDeg)) this.view.azimuth = azimuthDeg;
+    if (Number.isFinite(elevationDeg)) this.view.elevation = elevationDeg;
+    this._clampView();
+    this._invalidate();
+  }
+
+  setJoint(name, degrees) {
+    if (this.dead || !this.scene || !Number.isFinite(degrees)) return undefined;
+    const joint = this.scene.manifest.joints.find((j) => j.name === name || j.name.split('_')[0] === name);
+    if (!joint) {
+      console.warn(`[vcad-viewer] this scene has no joint "${name}"`);
+      return undefined;
+    }
+    // A pose the page sets wins over the motion loop: it stops (play() starts it again).
+    this.stop();
+    const rad = this.renderer.setAngle(joint.link, degrees * DEG);
+    this.kin.q[joint.link] = rad;
+    this._fitKick();
+    this._invalidate();
+    return rad / DEG;
+  }
+
+  /** Where the arm is now, motion loop included: the camera's direction and every joint in degrees, by short name. */
+  getPose() {
+    if (this.dead || !this.scene) return undefined;
+    const joints = {};
+    for (const j of this.scene.manifest.joints) joints[j.name.split('_')[0]] = (this.kin.q[j.link] ?? 0) / DEG;
+    return { view: this.view ? [this.view.azimuth, this.view.elevation] : null, joints };
+  }
+
+  // ---- motion
+
+  play(name = 'showcase') {
+    if (this.dead || !this.scene) return false;
+    const poses = MOTIONS[name];
+    if (!poses) return console.warn(`[vcad-viewer] no motion "${name}"`), false;
+    if (typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+    this.player = { name, poses, k: 0, from: null, to: null, t0: 0, dur: 0, holdUntil: performance.now() + HOLD_MS, pausedUntil: 0, settling: true };
+    this._playLoop();
+    return true;
+  }
+
+  stop() {
+    this.player = null;
+    cancelAnimationFrame(this._playRaf);
+  }
+
+  // The pose `poses[k]` as absolute angles: offsets from the baked pose, by joint-name prefix.
+  // Offsets are pulled back toward the baked pose until the tool stays well inside the frame,
+  // whatever the canvas shape or the scene's camera.
+  _poseAngles(pose) {
+    // The 'product' fit follows the arm wherever it goes: nothing to pull back.
+    for (let k = 1; k > 0.05; k *= 0.7) {
+      const q = this.kin.q.slice();
+      for (const j of this.scene.manifest.joints) {
+        if (j.link === this.kin.mount?.link) continue;
+        const short = j.name.split('_')[0];
+        q[j.link] = this.kin.clamp(j.link, this.kin.home[j.link] + k * (pose[short] ?? 0) * DEG);
+      }
+      if (this.fit === 'product' || this._inFrame(q)) return q;
+    }
+    return null;
+  }
+
+  _inFrame(q, margin = 0.12) {
+    const t = this.cam && this.kin.tool(q);
+    const s = t && this._project(t.p);
+    if (!s) return !this.cam;
+    const w = this.canvas.clientWidth;
+    const h = this.canvas.clientHeight;
+    return s[0] > w * margin && s[0] < w * (1 - margin) && s[1] > h * margin && s[1] < h * (1 - margin);
+  }
+
+  // Where the tool's grab point is on the canvas, in CSS px (null when there is no tool or it is behind the eye).
+  toolScreen() {
+    if (!this.cam || !this.kin?.mount) return null;
+    const t = this.kin.tool();
+    return t ? this._project(t.p) : null;
+  }
+
+  _playLoop() {
+    cancelAnimationFrame(this._playRaf);
+    const tick = () => {
+      const p = this.player;
+      if (!p || this.dead) return;
+      this._playRaf = requestAnimationFrame(tick);
+      const now = performance.now();
+      if (this.hand || now < p.pausedUntil || document.hidden || !this.onscreen) {
+        // Held, just let go, or out of sight: the loop waits, then moves on from wherever the arm is.
+        p.from = null;
+        p.holdUntil = 0;
+        return;
+      }
+      if (!p.from) {
+        if (now < p.holdUntil) return;
+        p.k = (p.k + 1) % p.poses.length;
+        const to = this._poseAngles(p.poses[p.k]);
+        if (!to) return; // no version of this pose keeps the tool in frame: on to the next
+        p.from = this.kin.q.slice();
+        p.to = to;
+        const most = Math.max(...p.to.map((v, i) => Math.abs(v - p.from[i]))) / DEG;
+        p.dur = Math.max(MIN_MOVE_MS, (most / MOVE_DEG_PER_S) * 1000);
+        p.t0 = now;
+      }
+      const t = ease((now - p.t0) / p.dur);
+      this._setAngles(p.from.map((a, i) => a + (p.to[i] - a) * t));
+      this._invalidate();
+      if (now - p.t0 >= p.dur) {
+        p.from = null;
+        p.holdUntil = now + HOLD_MS;
+        p.settling = true;
+      }
+    };
+    this._playRaf = requestAnimationFrame(tick);
+  }
+
+  resize() {
+    if (this.dead || !this.renderer) return;
+    if (this._sizeCanvas()) this._invalidate();
+  }
+
+  destroy() {
+    if (this.dead) return;
+    this._teardown();
+  }
+
+  on(type, fn) {
+    this.listeners[type]?.add(fn);
+    // `ready` is a state as much as an event: a listener added after the first frame still hears it.
+    if (type === 'ready' && this.isReady) queueMicrotask(() => this.listeners.ready.has(fn) && !this.dead && fn({ ...this.stats }));
+    return () => this.listeners[type]?.delete(fn);
+  }
+
+  // ---- sizes
+
+  // Match the canvas's backing store to its box, in device pixels (a phone's
+  // 3x is capped at 2x: the tracer cannot fill it and the blit only costs).
+  _sizeCanvas() {
+    const c = this.canvas;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round(c.clientWidth * dpr));
+    const h = Math.max(1, Math.round(c.clientHeight * dpr));
+    if (c.width === w && c.height === h && this._sized) return false;
+    c.width = w;
+    c.height = h;
+    this.renderer.setCanvasSize(w, h);
+    this._sized = true;
+    return true;
+  }
+
+  // The canvas's shape at about `pixels` pixels, never more than the canvas has.
+  _fit(pixels) {
+    const { width, height } = this.canvas;
+    const k = Math.min(1, Math.sqrt(pixels / (width * height)));
+    // Even sizes, and coarse steps so a small change in the budget does not reallocate.
+    const snap = (v) => Math.max(16, Math.round((v * k) / 16) * 16);
+    return k === 1 ? [width, height] : [snap(width), snap(height)];
+  }
+
+  // The draft size for frames of `n` samples. A size within a quarter of the
+  // current one is kept, so a drag does not reallocate on every wobble of
+  // the estimate.
+  _draftSize(n) {
+    // Priced from the last settle's cost per pixel-sample once there is one:
+    // a draft pass's own timing carries fixed per-frame costs (denoise, blit,
+    // present) that read as dearer pixels the smaller the frame gets.
+    const [sw, sh] = this.stats.settleSize ?? [0, 0];
+    const perSample = this.stats.settleMs && sw ? this.stats.settleMs / (SETTLE_SAMPLES * sw * sh) : this.msPerPixel;
+    const guess = perSample ? DRAFT_BUDGET_MS / (perSample * n) : 110_000 / n;
+    const want = Math.max(MIN_DRAFT_PIXELS, Math.min(guess, MAX_SETTLE_PIXELS));
+    const have = this.renderSize[0] * this.renderSize[1];
+    if (have && Math.abs(want - have) < have * 0.25) return this.renderSize;
+    return this._fit(want);
+  }
+
+  _settlePixels() {
+    if (!this.msPerPixel) return MIN_SETTLE_PIXELS * 2;
+    const affordable = SETTLE_BUDGET_MS / (SETTLE_SAMPLES * this.msPerPixel * SETTLE_COST_OVER_DRAFT);
+    return Math.max(MIN_SETTLE_PIXELS, Math.min(affordable, MAX_SETTLE_PIXELS));
+  }
+
+  // The refine size: one pass near REFINE_PASS_MS, never past the canvas.
+  // Priced from the settle just run (the same depth, measured whole), not
+  // from draft passes, which carry start-up costs.
+  _refinePixels() {
+    const [w, h] = this.stats.settleSize;
+    if (!this.stats.settleMs || !w) return 0;
+    const perPixel = this.stats.settleMs / (SETTLE_SAMPLES * w * h);
+    return REFINE_PASS_MS / perPixel;
+  }
+
+  _setRenderSize([w, h]) {
+    if (this.renderSize[0] === w && this.renderSize[1] === h) return;
+    this.renderer.setRenderSize(w, h);
+    this.renderSize = [w, h];
+  }
+
+  // ---- camera
+
+  _clampView() {
+    const [lo, hi] = this.scene?.manifest.camera.elevationRange ?? [0, 80];
+    this.view.elevation = Math.min(hi, Math.max(lo, this.view.elevation));
+    this.view.azimuth = ((((this.view.azimuth + 180) % 360) + 360) % 360) - 180;
+  }
+
+  // World points the 'product' fit keeps in frame: the corners of every arm instance and the shown tool's, posed as
+  // the arm is now (rest-frame bounds through each link's transform).
+  _productPoints() {
+    const m = this.scene.manifest;
+    const qs = [this.kin.q];
+    const shown = m.instances.filter((n) => !isSet(n) && (n.tool === undefined || n.tool === (this.tool ?? null)));
+    const pts = [];
+    for (const q of qs) {
+      const T = this.kin.fk(q);
+      for (const n of shown) {
+        const M = n.link == null ? IDENT : T[n.link];
+        for (let c = 0; c < 8; c++) pts.push(apply(M, [n.bounds[c & 1][0], n.bounds[(c >> 1) & 1][1], n.bounds[(c >> 2) & 1][2]]));
+      }
+    }
+    return pts;
+  }
+
+  // Target and distance that fit `pts` in the frustum looking along `f` (unit) with right `r` and up `u`.
+  _fitPoints(pts, f, r, u, tan, aspect) {
+    const k = 1 - 2 * this.fitMargin;
+    const tx = tan * aspect * k;
+    const ty = tan * k;
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (const p of pts) for (let i = 0; i < 3; i++) (lo[i] = Math.min(lo[i], p[i])), (hi[i] = Math.max(hi[i], p[i]));
+    let target = scale(add(lo, hi), 0.5);
+    let d = 0;
+    // Two rounds: fit about the bbox centre, then re-centre on what the frame actually holds and fit again.
+    for (let round = 0; round < 2; round++) {
+      d = 0;
+      for (const p of pts) {
+        const v = sub(p, target);
+        const z = dot(v, f);
+        d = Math.max(d, Math.abs(dot(v, r)) / tx - z, Math.abs(dot(v, u)) / ty - z);
+      }
+      if (round) break;
+      const eye = sub(target, scale(f, d));
+      let [x0, x1, y0, y1] = [Infinity, -Infinity, Infinity, -Infinity];
+      for (const p of pts) {
+        const v = sub(p, eye);
+        const z = dot(v, f);
+        const x = dot(v, r) / z;
+        const y = dot(v, u) / z;
+        (x0 = Math.min(x0, x)), (x1 = Math.max(x1, x)), (y0 = Math.min(y0, y)), (y1 = Math.max(y1, y));
+      }
+      // Slide the camera sideways so the projected extents sit in the middle of the frame.
+      target = add(target, add(scale(r, ((x0 + x1) / 2) * d), scale(u, ((y0 + y1) / 2) * d)));
+    }
+    return { target, d };
+  }
+
+  // Another eased framing step next frame (the 'product' fit), while the framing is still on its way.
+  _fitKick() {
+    if (this.fit !== 'product' || this._fitRaf || this.dead) return;
+    this._fitRaf = requestAnimationFrame(() => {
+      this._fitRaf = 0;
+      if (this.dead || !this.scene) return;
+      this._applyCamera();
+      this._invalidate();
+    });
+  }
+
+  setFit(mode) {
+    if (this.dead) return;
+    this.fit = mode === 'product' ? 'product' : 'scene';
+    this._fitCur = null;
+    if (this.scene) {
+      this._applyCamera();
+      this._invalidate();
+    }
+  }
+
+  _applyCamera() {
+    const cam = this.scene.manifest.camera;
+    const az = this.view.azimuth * DEG;
+    const el = this.view.elevation * DEG;
+    const aspect = this.canvas.width / this.canvas.height;
+    const tan = Math.tan((cam.fov * DEG) / 2);
+    const back = [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)];
+    let target = cam.target;
+    // The scene's distance frames it at the scene's own aspect; a narrower
+    // canvas backs off so the same width still fits.
+    let d = cam.distance * Math.max(1, (cam.aspect ?? aspect) / aspect);
+    if (this.fit === 'product' && this.kin) {
+      const f0 = scale(back, -1);
+      const r0 = norm(cross(f0, [0, 0, 1]));
+      // Held still while the tool is in the hand: the drag plane is the camera's, so it must not move under it.
+      const goal = this.hand && this._fitCur ? this._fitCur : this._fitPoints(this._productPoints(), f0, r0, cross(r0, f0), tan, aspect);
+      // Ease toward the pose's framing, backing off quicker than closing in so a move clips for a frame at most.
+      const now = performance.now();
+      let cur = this._fitCur;
+      if (!cur) cur = goal;
+      else {
+        const dt = Math.min(100, now - this._fitT);
+        const a = 1 - Math.exp(-dt / (goal.d > cur.d ? FIT_EASE_OUT_MS : FIT_EASE_IN_MS));
+        cur = { target: add(cur.target, scale(sub(goal.target, cur.target), a)), d: cur.d + (goal.d - cur.d) * a };
+      }
+      this._fitT = now;
+      this._fitCur = cur;
+      ({ target, d } = cur);
+      const off = Math.abs(goal.d - cur.d) + Math.hypot(...sub(goal.target, cur.target));
+      if (off > 0.2) this._fitKick();
+    }
+    const [tx, ty, tz] = target;
+    const eye = [tx + d * back[0], ty + d * back[1], tz + d * back[2]];
+    this.renderer.setCamera(eye[0], eye[1], eye[2], tx, ty, tz, cam.fov * DEG);
+    const f = norm(sub(target, eye));
+    const r = norm(cross(f, [0, 0, 1]));
+    this.cam = { eye, f, r, u: cross(r, f), tan, aspect };
+  }
+
+  // World point -> CSS pixels in the canvas box.
+  _project(p) {
+    const c = this.cam;
+    const v = sub(p, c.eye);
+    const z = dot(v, c.f);
+    if (z <= 0) return null;
+    const x = dot(v, c.r) / z / (c.tan * c.aspect);
+    const y = dot(v, c.u) / z / c.tan;
+    return [(x * 0.5 + 0.5) * this.canvas.clientWidth, (0.5 - y * 0.5) * this.canvas.clientHeight];
+  }
+
+  // CSS pixels -> a ray direction from the eye.
+  _ray(px, py) {
+    const c = this.cam;
+    const x = ((px / this.canvas.clientWidth) * 2 - 1) * c.tan * c.aspect;
+    const y = (1 - (py / this.canvas.clientHeight) * 2) * c.tan;
+    return norm(add(c.f, add(scale(c.r, x), scale(c.u, y))));
+  }
+
+  _hitsTool(clientX, clientY) {
+    if (!this.grabbable || !this.cam || !this.kin?.mount) return false;
+    const t = this.kin.tool();
+    const s = t && this._project(t.p);
+    if (!s) return false;
+    const box = this.canvas.getBoundingClientRect();
+    return Math.hypot(clientX - box.left - s[0], clientY - box.top - s[1]) < GRAB_RADIUS_PX;
+  }
+
+  // ---- pointer
+
+  _pointerDown(e) {
+    if (this.dead || !this.view || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    this._interacted();
+    if (this._hitsTool(e.clientX, e.clientY)) {
+      const t = this.kin.tool();
+      const box = this.canvas.getBoundingClientRect();
+      const ray = this._ray(e.clientX - box.left, e.clientY - box.top);
+      // Drag in the plane through the grab point facing the camera; keep the offset from where it was caught.
+      const k = dot(sub(t.p, this.cam.eye), this.cam.f) / dot(ray, this.cam.f);
+      const hit = add(this.cam.eye, scale(ray, k));
+      this.hand = { id: e.pointerId, point: t.p, offset: sub(t.p, hit), axis: t.a };
+      this.canvas.setPointerCapture?.(e.pointerId);
+      this.canvas.style.cursor = 'grabbing';
+      if (this.player) this.player.pausedUntil = Infinity;
+      this.emit('grab', {});
+      return;
+    }
+    this.pointer = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    this.canvas.setPointerCapture?.(e.pointerId);
+    this.canvas.style.cursor = 'grabbing';
+  }
+
+  _pointerMove(e) {
+    if (this.hand && this.hand.id === e.pointerId && !this.dead) {
+      const box = this.canvas.getBoundingClientRect();
+      const ray = this._ray(e.clientX - box.left, e.clientY - box.top);
+      const k = dot(sub(this.hand.point, this.cam.eye), this.cam.f) / dot(ray, this.cam.f);
+      const target = add(add(this.cam.eye, scale(ray, k)), this.hand.offset);
+      target[2] = Math.max(target[2], 25); // not through the desk
+      this.hand.target = target;
+      if (!this._followRaf) this._followRaf = requestAnimationFrame(() => this._follow());
+      return;
+    }
+    if (!this.pointer && this.grabbable && e.pointerType === 'mouse') {
+      this.canvas.style.cursor = this._hitsTool(e.clientX, e.clientY) ? 'grab' : this.orbit ? 'grab' : '';
+    }
+    const p = this.pointer;
+    if (!p || p.id !== e.pointerId || this.dead) return;
+    const dx = e.clientX - p.x;
+    const dy = e.clientY - p.y;
+    if (!dx && !dy) return;
+    p.x = e.clientX;
+    p.y = e.clientY;
+    this.view.azimuth -= dx * ORBIT_DEG_PER_PX;
+    this.view.elevation += dy * ORBIT_DEG_PER_PX;
+    this._clampView();
+    this._invalidate();
+  }
+
+  // One IK step a frame toward the hand, for as long as the tool still trails it: the IK turns no joint
+  // more than a few degrees a step, so the arm stays continuous and catches up after a quick move.
+  _follow() {
+    this._followRaf = 0;
+    const h = this.hand;
+    if (!h?.target || this.dead) return;
+    const before = this.kin.q.slice();
+    this._setAngles(this.kin.ik(h.target, { axis: h.axis }));
+    this._invalidate();
+    const moved = Math.max(...this.kin.q.map((v, i) => Math.abs(v - before[i])));
+    if (moved > 1e-4) this._followRaf = requestAnimationFrame(() => this._follow());
+  }
+
+  _pointerUp(e) {
+    if (this.hand && this.hand.id === e.pointerId) {
+      this.hand = null;
+      this.canvas.style.cursor = 'grab';
+      if (this.player) this.player.pausedUntil = performance.now() + RESUME_MS;
+      this.lastChange = performance.now();
+      this.emit('release', {});
+      this._kick();
+      return;
+    }
+    if (!this.pointer || this.pointer.id !== e.pointerId) return;
+    this.pointer = null;
+    if (this.dead) return;
+    this.canvas.style.cursor = 'grab';
+    this.lastChange = performance.now();
+    this._kick();
+  }
+
+  _interacted() {
+    if (this.interacted) return;
+    this.interacted = true;
+    this.emit('interact', {});
+  }
+
+  // ---- the loop
+  //
+  // draft:  1 sample per pass at a size that keeps a pass near
+  //         DRAFT_BUDGET_MS, restarted by every change.
+  // settle: once nothing has changed for SETTLE_DELAY_MS and the pointer is
+  //         up, accumulate SETTLE_SAMPLES at the settle size.
+  // refine: then the same again nearer canvas resolution, shown once it has
+  //         REFINE_SHOWN_FROM, on to REFINE_SAMPLES.
+  // idle:   nothing is scheduled at all until the next change.
+
+  _invalidate() {
+    this.changed = true;
+    // Changes arriving in a stream (a joint on a slider) are treated like a drag.
+    this.stream = performance.now() - this.lastChange < 300;
+    this.lastChange = performance.now();
+    this._kick();
+  }
+
+  _kick() {
+    if (this.running || this.dead || !this.scene) return;
+    clearTimeout(this.timer);
+    this.running = true;
+    requestAnimationFrame(() => this._tick());
+  }
+
+  async _tick() {
+    try {
+      const again = await this._step();
+      this.running = false;
+      // `changed`: something was set while this pass was finishing (from a `settled` handler, say).
+      if (again === true || this.changed) this._kick();
+      else if (typeof again === 'number' && !this.dead) {
+        this.timer = setTimeout(() => this._kick(), again);
+      }
+    } catch (e) {
+      this.running = false;
+      this._fail(e instanceof Error ? e : new Error(String(e)));
+    }
+  }
+
+  // One pass. Returns true to run again next frame, a delay in ms to look
+  // again later, or false when there is nothing left to do.
+  async _step() {
+    if (this.dead || !this.scene) return false;
+    if (this.canvas.clientWidth === 0 || this.canvas.clientHeight === 0) return false;
+    if (this.changed) {
+      this.changed = false;
+      if (this.phase === 'rest' || this.phase === 'light') {
+        this.renderer.setTile(0, 0, 0, 0);
+        this.renderer.setTraceMix(1);
+        this.renderer.setLightTransfer(false);
+      }
+      this.phase = 'draft';
+      this.frame = 0;
+    }
+    const still = !this.pointer && !this.hand && performance.now() - this.lastChange >= SETTLE_DELAY_MS;
+    // (A settle needs a measured draft pass to size itself: the first few after start-up are waited for.)
+    if (this.phase === 'draft' && still && this.frame > 0 && this.raster && !this.trace) {
+      // The raster frame is the picture: settled as soon as it is drawn.
+      this.phase = 'idle';
+      this.stats.settleMs = 0;
+      this.stats.settleSize = [this.canvas.width, this.canvas.height];
+      this.stats.samples = 0;
+      if (this.player?.settling) {
+        this.player.settling = false;
+        this.player.holdUntil = Math.min(this.player.holdUntil, performance.now() + HOLD_AFTER_SETTLE_MS);
+      }
+      this.emit('settled', { ...this.stats });
+      return false;
+    }
+    if (this.phase === 'draft' && still && this.frame > 0 && this.raster) {
+      this.phase = 'light';
+      this.frame = 0;
+      this.band = 0;
+      this.restShown = false;
+      this.settleStart = performance.now();
+      if (this.motion) this.renderer.setMotion((this.motion = false));
+      const [cw, ch] = [this.canvas.width, this.canvas.height];
+      this._setRenderSize([Math.max(1, Math.round(cw / LIGHT_SCALE)), Math.max(1, Math.round(ch / LIGHT_SCALE))]);
+      this.renderer.setLightTransfer(true);
+    }
+
+    if (this.phase === 'light') {
+      const [w, h] = this.renderSize;
+      const bands = Math.max(1, Math.ceil((w * h) / TILE_PIXELS));
+      const bh = Math.ceil(h / bands);
+      this._applyCamera();
+      while (this.frame < LIGHT_SAMPLES || this.band > 0) {
+        if (this.band === 0) this.frame++;
+        const y = this.band * bh;
+        const last = this.band === bands - 1;
+        const done = this.frame - 1 + (this.band + 1) / bands;
+        const share = Math.min(1, Math.max(0, (done - 1) / (LIGHT_TAKEOVER - 1)) ** 1.5);
+        this.renderer.setTraceMix(share);
+        this.renderer.setTile(0, y, w, Math.min(bh, h - y));
+        await this.renderer.render(this.frame, share > 0);
+        if (this.dead) return false;
+        this.band = last ? 0 : this.band + 1;
+        if (this.changed || this.pointer) return true;
+      }
+      this.stats.lightMs = performance.now() - this.settleStart;
+      this.renderer.setLightTransfer(false);
+      this.phase = 'rest';
+      this.frame = 0;
+      this.band = 0;
+      this._setRenderSize([this.canvas.width, this.canvas.height]);
+    } else if (this.phase === 'draft' && still && this.frame > 0 && (this.msPerPixel || this.frame >= 3)) {
+      this.phase = 'settle';
+      this.frame = 0;
+      this.settleStart = performance.now();
+    }
+
+    if (this.phase === 'rest') {
+      const [w, h] = this.renderSize;
+      const bands = Math.max(1, Math.ceil((w * h) / TILE_PIXELS));
+      const bh = Math.ceil(h / bands);
+      this._applyCamera();
+      while (this.frame < REST_SAMPLES || this.band > 0) {
+        if (this.band === 0) this.frame++;
+        const y = this.band * bh;
+        const last = this.band === bands - 1;
+        // Every band is shown as it lands, so the light fills in at the
+        // band rate rather than a frame at a time. The bands above this one
+        // hold a sample more than those below: the share goes by the mean,
+        // and starts after the first sample, which reads darkest.
+        const done = this.frame - 1 + (this.band + 1) / bands;
+        const mix = Math.min(1, Math.max(0, (done - 1) / (REST_TAKEOVER - 1)) ** 1.5);
+        const show = mix > 0;
+        this.renderer.setTraceMix(mix);
+        this.renderer.setTile(0, y, w, Math.min(bh, h - y));
+        await this.renderer.render(this.frame, show);
+        if (this.dead) return false;
+        this.band = last ? 0 : this.band + 1;
+        if (last && mix >= 1 && !this.restShown) {
+          this.restShown = true;
+          this.stats.settleMs = performance.now() - this.settleStart;
+          this.stats.settleSize = [w, h];
+          this.stats.samples = this.frame;
+          if (this.player?.settling) {
+            this.player.settling = false;
+            this.player.holdUntil = Math.min(this.player.holdUntil, performance.now() + HOLD_AFTER_SETTLE_MS);
+          }
+          this.emit('settled', { ...this.stats });
+        }
+        // Input lands between bands: hand the GPU back to the raster tier.
+        if (this.changed || this.pointer) return true;
+      }
+      this.renderer.setTile(0, 0, 0, 0);
+      this.renderer.setTraceMix(1);
+      this.phase = 'idle';
+      this.stats.samples = this.frame;
+      this.stats.refineSize = [w, h];
+      return false;
+    }
+
+    if (this.phase === 'draft' && this.raster) {
+      // One raster frame per change; nothing more to do until the next.
+      if (this.frame >= 1) return this.pointer ? false : SETTLE_DELAY_MS;
+      this._applyCamera();
+      const t0 = performance.now();
+      await this.renderer.renderRaster(this.canvas.width, this.canvas.height);
+      if (this.dead) return false;
+      this.frame = 1;
+      this.stats.draftMs = performance.now() - t0;
+      this.stats.draftSize = [this.canvas.width, this.canvas.height];
+      if (!this.isReady) {
+        this.isReady = true;
+        this.emit('ready', { ...this.stats });
+      }
+      return true;
+    }
+
+    if (this.phase === 'draft') {
+      if (this.frame >= DRAFT_SAMPLES) {
+        // Held still with the pointer down: wait for it, burning nothing.
+        return this.pointer ? false : SETTLE_DELAY_MS;
+      }
+      const moving = !!(this.pointer || this.hand || this.stream);
+      // While moving, each frame is MOVING_SAMPLES fresh samples, denoised. A
+      // change made from outside (a tool, a colour, a joint) has no such
+      // hurry: a few more go into the first frame it shows.
+      const n = moving ? MOVING_SAMPLES : Math.min(DRAFT_BURST, DRAFT_SAMPLES - this.frame);
+      // Sized for a moving frame whatever this one is, so letting go does not
+      // drop to a smaller picture for the passes before the settle.
+      if (this.frame === 0) this._setRenderSize(this._draftSize(MOVING_SAMPLES));
+      this._applyCamera();
+      const t0 = performance.now();
+      let last;
+      for (let i = 0; i < n; i++) last = this.renderer.render(++this.frame, i === n - 1);
+      await last;
+      if (this.dead) return false;
+      const ms = (performance.now() - t0) / n;
+      // The first pass a device ever runs pays for pipeline warm-up: it says
+      // nothing about the steady cost, so it is not measured.
+      if (this.passes++ > 0) {
+        const per = ms / (this.renderSize[0] * this.renderSize[1]);
+        // A hitch (a busy main thread, a throttled tab) must not shrink the picture for good.
+        const seen = this.msPerPixel ? Math.min(per, this.msPerPixel * 2) : per;
+        this.msPerPixel = this.msPerPixel ? this.msPerPixel * 0.7 + seen * 0.3 : seen;
+      }
+      this.stats.draftMs = ms;
+      this.stats.draftSize = [...this.renderSize];
+      this.stats.msPerPixel = this.msPerPixel;
+      if (!this.isReady) {
+        this.isReady = true;
+        this.emit('ready', { ...this.stats });
+      }
+      return true;
+    }
+
+    if (this.phase === 'settle') {
+      if (this.frame === 0) {
+        if (this.motion) this.renderer.setMotion((this.motion = false));
+        this._setRenderSize(this._fit(this._settlePixels()));
+        this.batch = 1;
+      }
+      this._applyCamera();
+      // Several passes a tick, shown once: the queue takes them back to
+      // back, where one pass per animation frame would leave the GPU idle
+      // most of the time.
+      const n = Math.min(this.batch, SETTLE_SAMPLES - this.frame);
+      const t0 = performance.now();
+      let last;
+      for (let i = 0; i < n; i++) {
+        ++this.frame;
+        // Under a raster frame the settle stays hidden: the refine replaces it.
+        const show = i === n - 1 && this.frame > SETTLE_HIDDEN_PASSES && !this.raster;
+        last = this.renderer.render(this.frame, show);
+      }
+      await last;
+      const ms = performance.now() - t0;
+      if (ms < SETTLE_TICK_MS * 0.6) this.batch = Math.min(this.batch + 1, 16);
+      else if (ms > SETTLE_TICK_MS * 1.5) this.batch = Math.max(1, this.batch >> 1);
+      if (this.dead || this.changed) return !this.dead;
+      if (this.frame < SETTLE_SAMPLES) return true;
+      this.phase = 'idle';
+      this.stats.settleMs = performance.now() - this.settleStart;
+      this.stats.settleSize = [...this.renderSize];
+      this.stats.samples = this.frame;
+      // The motion loop holds a pose until its picture is sharp, then a little longer.
+      if (this.player?.settling) {
+        this.player.settling = false;
+        this.player.holdUntil = Math.min(this.player.holdUntil, performance.now() + HOLD_AFTER_SETTLE_MS);
+      }
+      this.emit('settled', { ...this.stats });
+      // Refine when a bigger picture is affordable; otherwise go on adding
+      // samples to this one, shown as they land.
+      const size = this._fit(this._refinePixels());
+      this.refineFresh = size[0] * size[1] > this.renderSize[0] * this.renderSize[1] * 1.2;
+      if (this.refineFresh) {
+        this._setRenderSize(size);
+        this.frame = 0;
+      }
+      this.phase = 'refine';
+      this.batch = 1;
+      return true;
+    }
+
+    if (this.phase === 'refine') {
+      this._applyCamera();
+      const n = Math.min(this.batch, REFINE_SAMPLES - this.frame);
+      const t0 = performance.now();
+      let last;
+      for (let i = 0; i < n; i++) {
+        ++this.frame;
+        // Hidden until it is no noisier than the settle it replaces.
+        const show = i === n - 1 && (!this.refineFresh || this.frame >= REFINE_SHOWN_FROM);
+        last = this.renderer.render(this.frame, show);
+      }
+      await last;
+      const ms = performance.now() - t0;
+      if (ms < SETTLE_TICK_MS * 0.6) this.batch = Math.min(this.batch + 1, 16);
+      else if (ms > SETTLE_TICK_MS * 1.5) this.batch = Math.max(1, this.batch >> 1);
+      if (this.dead || this.changed) return !this.dead;
+      if (this.frame < REFINE_SAMPLES) return true;
+      this.phase = 'idle';
+      this.stats.samples = this.frame;
+      this.stats.refineSize = [...this.renderSize];
+      return false;
+    }
+    return false;
+  }
+}
+
+/**
+ * Trace `opts.scene` (the URL of a scene.json) into `canvas`.
+ *
+ * Rejects if WebGPU is missing, no device comes up, or the scene cannot be
+ * loaded. After it resolves nothing throws: problems arrive as `error` events.
+ */
+export async function createViewer(canvas, opts = {}) {
+  if (!canvas || !opts.scene) throw new Error('createViewer(canvas, { scene }) needs a canvas and a scene URL');
+  await ensure();
+  // One viewer per canvas: a second takes it over from the first.
+  for (const old of [...live]) if (old.canvas === canvas) old._teardown();
+  const v = new Viewer(canvas, opts);
+  live.add(v);
+  try {
+    await v.load(opts.scene);
+  } catch (e) {
+    v._teardown();
+    throw e;
+  }
+  return {
+    setColorway: (id) => v.setColorway(id),
+    setVariant: (id) => v.setVariant(id),
+    setFinish: (material, value, colorway) => v.setFinish(material, value, colorway),
+    getFinish: (material) => v.getFinish(material),
+    setTool: (id) => v.setTool(id),
+    loadScene: (url) => v.loadScene(url),
+    setView: (az, el) => v.setView(az, el),
+    setJoint: (name, degrees) => v.setJoint(name, degrees),
+    setFit: (mode) => v.setFit(mode),
+    getPose: () => v.getPose(),
+    play: (name) => v.play(name),
+    setStudio: (theme) => v.setStudio(theme),
+    toolScreen: () => v.toolScreen(),
+    stop: () => v.stop(),
+    resize: () => v.resize(),
+    destroy: () => v.destroy(),
+    on: (type, fn) => v.on(type, fn),
+    /** Not part of the contract: what the loop measured, for demos and reports. */
+    get stats() {
+      return { ...v.stats, phase: v.phase, samples: v.frame, colorway: v.colorway, variant: v.variant, tool: v.tool, view: { ...v.view } };
+    },
+  };
+}

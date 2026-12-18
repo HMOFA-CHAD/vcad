@@ -2577,7 +2577,7 @@ dependencies = [
 [[package]]
 name = "kosm-render"
 version = "0.2.0"
-source = "git+https://github.com/ecto/kosm?rev=59b1d03ec45cf9e9a04ccbbbef0bcc06d8f559d4#59b1d03ec45cf9e9a04ccbbbef0bcc06d8f559d4"
+source = "git+https://github.com/ecto/kosm?rev=e6f1dc3bde7cd6e2123062c9609ea24164d48d0a#e6f1dc3bde7cd6e2123062c9609ea24164d48d0a"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -6767,7 +6767,7 @@ dependencies = [
  "bytemuck",
  "js-sys",
  "kosm-render",
- "naga 30.0.1",
+ "naga 30.0.2",
  "pollster",
  "rayon",
  "smallvec",
@@ -7444,6 +7444,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcad-viewer-wasm"
+version = "0.11.0"
+dependencies = [
+ "bytemuck",
+ "console_error_panic_hook",
+ "flate2",
+ "js-sys",
+ "kosm-render",
+ "libloading",
+ "png",
+ "pollster",
+ "serde_json",
+ "vcad-kernel-math 0.11.0",
+ "vcad-kernel-raytrace 0.11.0",
+ "vcad-kernel-tessellate 0.11.0",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "venial"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7589,7 +7610,7 @@ version = "0.11.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3,0.10",
+ "syn 3.0.10",
 ]
 
 [[package]]

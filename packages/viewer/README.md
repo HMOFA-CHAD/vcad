@@ -1,0 +1,292 @@
+# @vcad/viewer
+
+vcad's WebGPU path tracer in a browser, as two static files:
+
+- `dist/viewer.js`: one ES module, no imports, no bundler needed
+- `dist/viewer_bg.wasm`: fetched by `viewer.js` from beside itself
+
+It traces a *baked scene*: triangle and BVH slabs packed ahead of time, plus a
+`scene.json` that says how the links hang together. There is no kernel in the
+bundle; nothing is tessellated in the browser. Moving a joint, changing the
+colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
+
+```html
+<canvas id="arm" style="width: 100%; aspect-ratio: 6 / 5"></canvas>
+<script type="module">
+  import { supported, createViewer } from '/viewer/viewer.js';
+  if (await supported()) {
+    const viewer = await createViewer(document.getElementById('arm'), {
+      scene: '/scenes/lymb/pro/scene.json',
+      colorway: 'black',
+      tool: 'gryp',
+    });
+    viewer.on('settled', () => console.log('picture is done'));
+  }
+</script>
+```
+
+## API
+
+| | |
+|---|---|
+| `supported(): Promise<boolean>` | True only if WebGPU is there *and* an adapter and a device come up *and* the tracer's pipeline builds on it. The first call on a machine compiles the shader; call it early. |
+| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, fit?, fitMargin?, studio?, studioExposure?, hdr?, raster?, trace?, denoise? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `studioExposure` (default `0.3` dark, `0.5` light) scales the studio's panels; `1` is the Blender match, which presses a white colourway flat and greys a black one. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). `raster` (default `true`): draw every frame with the raster tier, moving or still; `false` traces them all. `trace` (default `false`): with the raster tier, have the tracer take over at rest (below). `denoise` (default `true`): denoise traced frames. `fit` (default `'scene'`): `'product'` frames the arm and its shown tool, posed as they are now, as large as the canvas allows whatever its shape: it refits as joints, the view, the tool or the canvas change, easing there (backing off fast, closing in slowly) so posing never pumps the camera, `fitMargin` (default `0.06`) of the frame clear on each side; `'scene'` keeps the scene's camera, backing off on a canvas narrower than the scene's aspect. Rejects if WebGPU, the device or the scene fails. |
+| `viewer.setColorway(id)` | One of the scene's `colorways`. |
+| `viewer.setVariant(id)` | One of the scene's `variants` (or `null`): a comparison material table baked beside each colourway as `<colourway>~<id>`, drawn in its place while set; a colourway without that variant draws as itself. Also taken from `opts.variant`, or the page's `?variant=` when that is absent. |
+| `viewer.setFinish(material, value, colorway?)` | A material's surface finish in the raster tier, live: positive a moulded grain (`1` full), negative turned (`-1` full: the highlight drawn out across grooves round the nearest joint axis), `0` smooth, clamped to ±2. Sets `colorway` (an id or a list), or every colourway when left out; returns the shown colourway's finish. `viewer.getFinish(material)` reads it. The tracer ignores finishes. |
+| `viewer.setTool(id \| null)` | One of the scene's `tools`, or `null` for the bare flange. The tool's chunk is fetched the first time it is asked for; the arm is not refetched. |
+| `viewer.loadScene(url): Promise<boolean>` | Swap the scene, keep the camera (and the colourway and tool, where the new scene has them). Never rejects: `false` plus a non-fatal `error` event if the scene could not be loaded, and the old one stays up. |
+| `viewer.setStudio('dark' \| 'light' \| null)` | Switch the studio look, or `null` for the scene's own. |
+| `viewer.setView(azimuthDeg, elevationDeg)` | Elevation is clamped to the scene's range. |
+| `viewer.setJoint(name, degrees)` | Clamped to the joint's range in the manifest. `name` is the joint's full name (`J2_sho_pitch`) or its prefix (`J2`). |
+| `viewer.getPose()` | `{ view: [azimuth, elevation], joints: { J1: deg, … } }`: the camera's direction and each joint's angle (degrees, keyed by the short name `setJoint` takes), read live, so mid-motion too. |
+| `viewer.setFit(mode)` | `'product'` or `'scene'`, as the `fit` option. |
+| `viewer.play(name = 'showcase'): boolean` | Start a motion loop: the arm eases between poses (offsets from the baked pose, pulled back until the tool stays in frame) and holds each for about 3 s, long enough to settle sharp. `false` under `prefers-reduced-motion`. Pauses while the tool is held, for 3 s after it is let go, while the tab is hidden and while the canvas is offscreen. |
+| `viewer.stop()` | Stop the loop where it is. `setJoint` stops it too: a pose the page sets wins. |
+| `viewer.toolScreen(): [x, y] \| null` | The grab point in CSS px within the canvas, for placing a "drag me" hint. |
+| `viewer.resize()` | Re-read the canvas's CSS size. A `ResizeObserver` already calls it; this is for the cases one misses. |
+| `viewer.destroy()` | Stop, drop listeners and GPU resources. |
+| `viewer.on('ready' \| 'settled' \| 'error' \| 'interact' \| 'grab' \| 'release', fn)` | `ready`: the first frame of the current scene is on the canvas (again after each `loadScene`; a listener added late still hears it). `settled`: the picture is done. `interact`: the first press on the canvas (once). `grab` / `release`: the tool was picked up / let go. Returns a function that removes the listener. |
+
+Behaviour worth knowing:
+
+- **Draw, then stop.** Each change is drawn once by the raster tier
+  (below); 100 ms after the last change `settled` fires and nothing more is
+  scheduled until the next change, so a still picture is exactly the last
+  moving frame. With `trace: true` the tracer takes over at rest instead,
+  emits `settled` once its frames have fully replaced the raster one, and
+  stops at 96 samples. A stream of changes (a joint on a slider) is
+  treated like a drag. Nothing moves on its own unless `play()` is called,
+  and `play()` refuses under `prefers-reduced-motion`.
+- **Grabbing** solves damped least squares over every actuated joint but the
+  tool roll, toward the point under the finger in the plane facing the camera,
+  keeping the tool's axis where it was when grabbed and drawing each joint
+  softly toward the baked pose so the arm stays natural. It is clamped to the
+  joint ranges and kept above the desk. A touch that starts on the tool does
+  not scroll the page; one that starts elsewhere still does.
+- **The studio look** is the shop's product-photo look, the same one
+  `studio-stills` renders: the product on the page colour (`#0b0907` dark,
+  `#f3eee4` light, exactly, at every pixel the product and its shadow leave
+  alone), lit by a key, a top light, a muni-orange rim and a cool rim that
+  turn with the camera, a dim room fill in the page colour, AgX (the raster
+  adds a contrast look, Blender's Punchy power with milder saturation, so a
+  dark colourway reads dark), and a floor
+  that is only its shadow, fading out round the base (which still bounces
+  light back up, as Cycles' catcher does). Sharp CAD edges are shaded as if
+  rounded to 0.6 mm and roughness wanders ±0.04, as in the Blender studio.
+  The desk is hidden.
+  The rig is sized from the product's rest bounds, so it holds still while
+  the arm moves. Defined once in `crates/vcad-viewer-wasm/src/studio.rs`.
+- **Every frame is rasterized.** Each frame (a drag, a grab, a joint, the
+  motion loop, the picture at rest) is drawn by a raster tier at
+  the canvas's own resolution with 4× MSAA: the same baked triangles, poses
+  and colourway, lit by the studio's own panels (GGX from the nearest point of each
+  panel, so a satin surface shows the softbox's shape; diffuse wrapped
+  round the terminator on pale materials, as light scattered inside a
+  white plastic comes out), a bounce term fitted to the traced frame's mean
+  luminance, AgX, and shadows: on the floor, the product flattened from
+  each panel, keeping its blocker's height, and blurred into a pyramid read
+  at the penumbra width that height gives (sharp at contact, softening with
+  height); on the product, half-size screen-space ambient occlusion and
+  soft shadow maps from the key and overhead panels. Measured at about
+  3.8 ms a frame at 1920×1600 on an M-series Mac, against 3.4 ms with the
+  floor-only shadow. It has no inter-reflection, bevel or grain. `crates/vcad-viewer-wasm/src/raster.rs`.
+- **With `trace: true`, at rest the light comes first.** 100 ms after the last change the
+  tracer starts at half the canvas's size (a quarter of the cost a
+  sample), and each band it finishes is shown as light laid onto the sharp
+  raster frame: the difference between the trace and a raster frame drawn
+  at the trace's size is upsampled onto the full-size raster frame, each
+  trace texel weighted by how much its raster texel looks like the sharp
+  pixel, so light does not bleed across an edge (`TRANSFER_WGSL` in
+  `raster.rs`). Its share starts after the first sample and is all of it
+  by 4, and it is traced on to 8. Measured on the Pro (1920×1600) as 16 px
+  blocks against the picture 13 full-size samples in: the light shows from
+  0.2 s, 98 % of blocks are within 4 levels (in 255) of that picture by
+  0.43 s, all of them by 0.75 s in the light studio and 1.9 s in the dark,
+  and the worst dip below both the raster frame and the end is 4 levels.
+- **Few samples, unbiased.** Two things made a few-sample trace read dark,
+  and so made the shading dip and come back as the light took over. Still
+  frames now draw white noise: kosm's blue-noise pattern scrambles its
+  Sobol points alike for every pixel, so at a few samples neighbouring
+  pixels share their error and an area read about 10 % dark until some ten
+  samples in (three with white noise). And the denoiser filters in linear
+  light: it decodes the tracer's tone-mapped picture (kosm's AgX inverted),
+  filters, and encodes again, because an average taken after the concave
+  tone curve reads darker than the light it averages, most at one sample.
+- **Then the full-size trace refines it.** At the canvas's own resolution,
+  in horizontal bands of about 0.4 MP (about 45 ms each, so a drag that
+  starts mid-trace waits for one band, not a frame). Every band from the
+  second sample on is shown as it lands, laid over the lit frame by
+  ((samples − 1) / 5)^1.5, so the picture slides on rather than stepping.
+  From 6 samples it is the trace alone and `settled` fires, about 3 s after
+  the last change; it refines on to 96.
+- **The tracer's budget.** On an M-series Mac a pixel-sample costs about
+  110 ns whatever the path depth (1 to 6 bounces measured the same), so a
+  960×800 frame of one sample is about 84 ms: too slow for motion at any
+  useful size, which is why motion is rasterized.
+- **Without the raster tier** (`raster: false`, demo: `?noraster`) motion is
+  traced: fresh 2-sample frames, denoised, sized to stay near 26 ms; then a
+  16-sample settle (about 0.6 s, shown from its 5th pass) and a refine at the
+  largest size whose pass costs about 200 ms, shown from 8 samples and on to
+  256 (`stats.refineSize`).
+- **Every traced frame is denoised.** Every traced frame shown goes through an edge-aware
+  à-trous filter first (three 5×5 iterations, in linear light),
+  guided by the tracer's primary hits: taps never cross a change of part,
+  floor or backdrop, a turned normal or a depth step. Its luminance
+  tolerance shrinks as 1/√samples. Backdrop pixels pass through, so the
+  page colour is exact. `denoise: false` (demo: `?nodenoise`) shows the
+  bare average. A pixel on an edge keeps its own average more and more
+  from 6 samples, wholly from 18, so settled edges stay anti-aliased; before
+  that edges are mostly noise and are filtered within their own surface
+  like the rest, then an anti-aliasing pass blends each edge pixel with its
+  3×3. A ramp, not a switch, so a refining picture never steps.
+- **Settling drops sparkle.** A settling average drops sparkle as it lands: a sample brighter than 16 times its
+  pixel's running mean is scaled down to that (kosm's outlier cap; on the
+  stills this removes 70-90 % of the specks for mean ΔE under 0.1).
+- **HDR** (`hdr`, above): the picture is the SDR one, in linear values,
+  with what the tone curve pressed against white lifted into the display's
+  headroom, only where the product covers the pixel; the page colour stays
+  exact.
+- **After `createViewer` resolves nothing throws.** `setTool`, `loadScene`,
+  and the rest report problems as `error` events. The event's payload is an
+  `Error` with a boolean `fatal`: `true` means the device is gone and the
+  canvas has been left blank (make a new viewer); `false` means the call
+  failed and the picture is as it was (a tool chunk that 404s, say).
+- An unknown colourway, tool or joint name is a `console.warn` and no change.
+- The canvas gets `touch-action: pan-y`, so a vertical swipe still scrolls the
+  page and a horizontal one orbits.
+- `viewer.stats` (not part of the contract) holds what the loop last
+  measured: draft pass time and size, settle time and size.
+
+## Scene format
+
+`scene.json` (`format: "vcad-viewer-scene"`, `version: 1`), millimetres, Z up:
+
+| key | |
+|---|---|
+| `slabs.nodes`, `slabs.triangles` | `{ url, bytes, capacity, stride, filter }`. The file holds the first `bytes` of the slab; `capacity` is the size with every tool loaded. Files are gzip (sniffed by magic, so a host that already sets `Content-Encoding` works too); `filter: "shuffle"` means the bytes are transposed by `stride` (byte 0 of every record, then byte 1, ...), which is what makes float records compress. |
+| `links` | `{ name, parent, origin, joint?, axis?, range? }`: each joint turns its link about `axis` through `origin`, both in the rest pose, and the chain composes parent first. |
+| `joints` | `{ name, link, range: [lo, hi] degrees, value }`; `value` is the pose the scene opens in. |
+| `instances` | `{ name, link, root, bounds, tool? }`: one BLAS each. `tool: "<id>"` shows only while that tool is mounted, `tool: null` only while none is. |
+| `materials`, `colorways`, `defaultColorway`, `variants?` | Material names, and per colourway one row per material: `[r, g, b, metallic, roughness, clearcoat, clearcoat_roughness, finish]` (linear). `finish` is raster-only and the tracer ignores it. A positive value (1 full) gives a fine moulded grain, fixed to the part and faded out where it would be finer than a pixel. A negative value makes the surface turned (-1 full): its highlight is drawn out across grooves that run round the nearest joint axis, both on barrels and on faced ends. |
+| `tools` | `{ id: { nodes, triangles } }`, each `{ url, bytes, offset, stride, filter }`: bytes to write into the slab at `offset`. |
+| `mount` | The tool mount: `{ link, origin, rotation }`, the frame a tool's geometry was placed in on that link. |
+| `camera` | `{ target, distance, fov, aspect, azimuth, elevation, elevationRange }` |
+| `look` | Backdrop gradient, area lights, path depth, firefly clamp. |
+
+The slabs are the tracer's own GPU layout (`vcad-kernel-raytrace`'s
+`GpuScene::instanced`): 48-byte BVH nodes, with a header and two records per
+instance at the front, and 64-byte triangles. The header's spare word is the
+*material base*, added to every triangle's material index, which is how a
+colourway is one 48-byte write.
+
+## Building
+
+```bash
+node packages/viewer/scripts/build.mjs                      # -> packages/viewer/dist
+node packages/viewer/scripts/build.mjs --copy-to DIR        # and copy both files into DIR
+```
+
+Needs `wasm-pack` and the wasm32 target. The script refuses to ship if a
+kernel crate has crept into the wasm crate's dependency tree. `dist/` is not
+checked in.
+
+## Baking
+
+A scene is baked in two steps: something that knows the model writes triangle
+soup per rigid link, and `bake_instanced` (an example in
+`vcad-kernel-raytrace`) packs it.
+
+```bash
+cargo build --release -p vcad --bin vcad
+cargo build --release -p vcad-kernel-raytrace --features gpu --example bake_instanced
+```
+
+`bake_instanced DIR` reads `DIR/parts.txt`:
+
+```
+instance base
+mesh base-0.tri 0        # file, material index
+mesh base-1.tri 3
+instance turret
+...
+```
+
+where a `.tri` file is little-endian `f32`, 18 per triangle (three corners,
+then a shading normal per corner). It writes `nodes.bin`, `triangles.bin` and
+`layout.txt` (where each instance's BLAS and triangles landed). A BLAS that
+comes out deeper than the shader's 64-entry stack is split into two instances.
+
+`bake/bake_lymb.py` is the driver for the Lymb arms. It reads the arm's own
+generator (the `rose` repo's `arm/`, copied first: nothing is written there)
+for the links at q = 0, the FK table, the joint ranges and the materials;
+tessellates with `vcad export`; welds and computes crease-angle normals; packs;
+cuts the tools' BLASes off the end into their own files; and writes
+`scene.json`.
+
+```bash
+uv run -q --with numpy --with scipy --with trimesh --with manifold3d --with fast-simplification --with rtree \
+    python packages/viewer/bake/bake_lymb.py OUT [--only pro mini] [--work DIR]
+```
+
+`OUT/pro` and `OUT/mini` are what a site serves. `LYMB_ARM_DIR` and
+`LYMB_TOOL_DIR` point it at the rose checkouts (the defaults are the worktrees
+it was written against); the commits it read are recorded in `scene.json`
+under `source`.
+
+## Stills
+
+`studio-stills` renders the shop's product images from the same scene, rig
+and tone, natively (Metal/Vulkan via wgpu), so the stills and the live
+viewer are one look:
+
+```bash
+cargo run --release -p vcad-viewer-wasm --features stills --bin studio-stills -- \
+  <scene dir> <out dir> --tool knub --shots hero,front,side,top,detail \
+  --themes dark,light --samples 256 --width 1800
+```
+
+Per shot and theme: `<shot>-<theme>.png` (16-bit, already over the page
+colour) and `<shot>-<theme>.webp` (q88, through `cwebp`). Cameras follow the
+shop's rules (angles from the base yaw, 36 mm sensor, 6:5, the product
+filling 84 % of the limiting side; `detail` fits the tool end).
+`--match viewer` uses the scene's viewer camera instead, for side-by-sides.
+The mean is denoised, guided by albedo and normal: `--denoise auto` (the
+default) uses Intel Open Image Denoise when a copy is installed (`$VCAD_OIDN`,
+Homebrew's, or Blender's) and kosm's à-trous otherwise; `oidn`, `atrous` and
+`off` choose. With OIDN, 16 samples are close to Blender's 128.
+
+Look regression: `--check <dir>` compares each still with the approved one
+of the same name in `<dir>` (the PNGs an approved run wrote) and exits 1 if
+the look moved: both box-filtered to a 48-cell grid, compared in CIELAB,
+failing past a mean ΔE of 0.6 or a 99th-percentile cell of 2.5 (`--max-de
+0.6,2.5`). Run it at 64 spp with `--denoise off`, so it does not depend on
+which denoiser a machine has. Measured on one Mac, it passes an unchanged
+look (p99 ≤ 2.11) and fails every shot with all lights ×0.9 (p99 ≥ 2.60);
+the margin is thin, so on another GPU check an unchanged render first.
+Approved stills must be RGB over the page (as `studio-stills` writes them),
+not transparent:
+
+```bash
+cargo run --release -p vcad-viewer-wasm --features stills --bin studio-stills -- \
+  <scene dir> /tmp/look --tool knub --shots hero,side,detail \
+  --samples 64 --width 600 --denoise off --check <approved dir>
+```
+
+It needs a GPU, so CI does not run it (hosted runners have none); run it
+before merging a change to the tracer, the rig or the tone.
+
+## Demo
+
+```bash
+node packages/viewer/scripts/build.mjs
+uv run ... python packages/viewer/bake/bake_lymb.py packages/viewer/scenes/lymb
+node packages/viewer/scripts/serve.mjs       # http://localhost:4178/demo/
+```
+
+Demo flags: `?play` runs the motion loop, `?nograb` turns grabbing off,
+`?sdr` keeps an 8-bit canvas on an HDR display,
+`?sweep` swings three joints forever (to judge a moving picture).
+
+`scenes/` is not checked in. WebGPU needs a secure context: `localhost` is
+one, a LAN address is not, so a phone needs HTTPS in front of the server.

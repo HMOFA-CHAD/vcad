@@ -1,0 +1,52 @@
+[package]
+name = "vcad-viewer-wasm"
+description = "vcad's WebGPU path tracer as a browser viewer: kosm-render's GPU tier and the instanced geometry WGSL, no kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# a cdylib for packages/viewer, not a library crate
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The renderer. Deliberately the ONLY vcad-side dependency: the geometry WGSL
+# is `include_str!`ed from vcad-kernel-raytrace's source tree rather than
+# linked, because that crate depends on the kernel (topo, booleans, rayon) and
+# this bundle must not. `packages/viewer/scripts/build.mjs` refuses to build
+# if a kernel crate turns up in the wasm32 dependency tree.
+kosm-render = { workspace = true, features = ["gpu"] }
+bytemuck = { workspace = true }
+# `studio-stills` only (the `stills` feature): never in the wasm bundle.
+serde_json = { workspace = true, optional = true }
+flate2 = { version = "1", optional = true }
+png = { version = "0.18", optional = true }
+pollster = { workspace = true, optional = true }
+# OIDN, loaded at run time when a copy is installed (see studio-stills/denoise.rs).
+libloading = { version = "0.8", optional = true }
+
+[features]
+# The native stills renderer, `src/bin/studio-stills/`.
+stills = ["dep:serde_json", "dep:flate2", "dep:png", "dep:pollster", "dep:libloading"]
+
+[[bin]]
+name = "studio-stills"
+required-features = ["stills"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["console", "HtmlCanvasElement"] }
+console_error_panic_hook = "0.1"
+
+[dev-dependencies]
+# The packer this crate's record writer must agree with, byte for byte.
+vcad-kernel-raytrace = { path = "../vcad-kernel-raytrace", features = ["gpu"] }
+vcad-kernel-math = { workspace = true }
+vcad-kernel-tessellate = { workspace = true }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ['-Oz']

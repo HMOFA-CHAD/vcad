@@ -1,0 +1,16 @@
+{
+  "name": "@vcad/viewer",
+  "version": "0.11.0",
+  "private": true,
+  "type": "module",
+  "description": "vcad's WebGPU path tracer as two static files: viewer.js and viewer_bg.wasm",
+  "license": "MIT",
+  "main": "dist/viewer.js",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build:wasm": "node scripts/build.mjs",
+    "demo": "node scripts/serve.mjs"
+  }
+}

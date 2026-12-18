@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@vcad/viewer demo</title>
+<style>
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #f3f2ef; color: #1b1b1c; }
+  main { max-width: 960px; margin: 0 auto; padding: 16px; }
+  canvas { display: block; width: 100%; aspect-ratio: 6 / 5; background: #dcdcdc; border-radius: 6px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  .row b { min-width: 72px; font-weight: 600; }
+  button { font: inherit; padding: 4px 10px; }
+  input[type=range] { flex: 1; min-width: 160px; }
+  pre { background: #fff; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; margin-top: 10px; }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="stage"></canvas>
+  <div class="row"><b>scene</b>
+    <button data-scene="pro">Lymb Pro</button><button data-scene="mini">Lymb Mini</button></div>
+  <div class="row"><b>colourway</b>
+    <button data-colorway="black">black</button><button data-colorway="white">white</button></div>
+  <div class="row"><b>tool</b>
+    <button data-tool="">none</button><button data-tool="knub">knub</button><button data-tool="gryp">gryp</button></div>
+  <div class="row"><b>joint</b>
+    <select id="joint"><option>J1_yaw</option><option selected>J2_sho_pitch</option><option>J3_upper_roll</option>
+      <option>J4_elbow</option><option>J6_wrist_pitch</option><option>J7_tool_roll</option></select>
+    <input id="angle" type="range" min="-180" max="180" step="1" value="-50"><span id="angleValue"></span></div>
+  <div class="row"><b>finish</b>
+    <select id="finishMat"><option selected>drum</option><option>skin</option><option>joint</option><option>puck</option></select>
+    <input id="finish" type="range" min="-2" max="2" step="0.05" value="0"><span id="finishValue"></span>
+    <small>turned &lt; 0 &lt; grain, shown colourway</small></div>
+  <div class="row"><b>view</b>
+    <button data-view="-35,20">default</button><button data-view="60,35">60°, 35°</button>
+    <button id="destroy">destroy</button></div>
+  <pre id="log">starting…</pre>
+</main>
+<script type="module">
+  // Scenes are baked into packages/viewer/scenes (gitignored): see ../README.md.
+  import { supported, createViewer } from '../dist/viewer.js';
+
+  const sceneUrl = (name) => `../scenes/lymb/${name}/scene.json`;
+  const log = document.getElementById('log');
+  const lines = [];
+  const say = (s) => {
+    lines.unshift(`${(performance.now() / 1000).toFixed(2)}s  ${s}`);
+    log.textContent = lines.slice(0, 14).join('\n');
+  };
+
+  const t0 = performance.now();
+  if (!(await supported())) {
+    say('WebGPU is not available here: no viewer.');
+  } else {
+    say(`supported() true after ${(performance.now() - t0).toFixed(0)} ms`);
+    const params = new URLSearchParams(location.search);
+    const viewer = await createViewer(document.getElementById('stage'), {
+      scene: sceneUrl(params.get('scene') ?? 'pro'),
+      colorway: params.get('colorway') ?? undefined,
+      tool: params.get('tool') ?? undefined,
+      grab: !params.has('nograb'),
+      studio: params.get('studio') ?? undefined,
+      hdr: params.has('sdr') ? false : 'auto',
+      denoise: !params.has('nodenoise'),
+      raster: !params.has('noraster'),
+      trace: params.has('trace'),
+      fit: params.get('fit') ?? undefined,
+      studioExposure: params.has('exposure') ? Number(params.get('exposure')) : undefined,
+    });
+    window.viewer = viewer; // for poking at from the console
+    say(`createViewer resolved after ${(performance.now() - t0).toFixed(0)} ms`);
+    viewer.on('ready', (s) => say(`ready: first frame ${s.draftSize.join('×')} in ${s.draftMs.toFixed(0)} ms`));
+    viewer.on('settled', (s) => {
+      window.lastSettled = s;
+      say(`settled: ${s.samples} spp at ${s.settleSize.join('×')} in ${s.settleMs.toFixed(0)} ms; ` +
+        `last draft ${s.draftMs.toFixed(1)} ms at ${s.draftSize.join('×')}`);
+    });
+    viewer.on('error', (e) => say(`error (${e.fatal ? 'fatal' : 'recovered'}): ${e.message}`));
+
+    const on = (sel, fn) => document.querySelectorAll(sel).forEach((b) => b.addEventListener('click', () => fn(b)));
+    on('[data-scene]', async (b) => {
+      const t = performance.now();
+      const ok = await viewer.loadScene(sceneUrl(b.dataset.scene));
+      say(`loadScene(${b.dataset.scene}) ${ok ? 'ok' : 'failed'} in ${(performance.now() - t).toFixed(0)} ms`);
+    });
+    on('[data-colorway]', (b) => viewer.setColorway(b.dataset.colorway));
+    on('[data-tool]', (b) => viewer.setTool(b.dataset.tool || null));
+    on('[data-view]', (b) => viewer.setView(...b.dataset.view.split(',').map(Number)));
+    document.getElementById('destroy').addEventListener('click', () => { viewer.destroy(); say('destroyed'); });
+    const angle = document.getElementById('angle');
+    const joint = document.getElementById('joint');
+    const show = (v) => { document.getElementById('angleValue').textContent = `${Number(v).toFixed(0)}°`; };
+    angle.addEventListener('input', () => show(viewer.setJoint(joint.value, Number(angle.value)) ?? angle.value));
+    show(angle.value);
+    // finish: the shown colourway's material, -2 (turned) .. 2 (grain)
+    const finish = document.getElementById('finish');
+    const finishMat = document.getElementById('finishMat');
+    const showFinish = (f) => { document.getElementById('finishValue').textContent = (f ?? 0).toFixed(2); };
+    const syncFinish = () => { const f = viewer.getFinish(finishMat.value) ?? 0; finish.value = f; showFinish(f); };
+    finish.addEventListener('input', () => showFinish(viewer.setFinish(finishMat.value, Number(finish.value), viewer.stats.colorway)));
+    finishMat.addEventListener('change', syncFinish);
+    on('[data-colorway]', () => syncFinish());
+    viewer.ready?.then?.(syncFinish);
+    setTimeout(syncFinish, 1500);
+    // ?play: the stage's own motion loop; grab the tool to take over, let go and it resumes
+    if (params.has('play')) viewer.play(params.get('play') || 'showcase');
+    viewer.on('grab', () => say('grab'));
+    viewer.on('release', () => say('release'));
+    // ?sweep: swing the arm forever (a stand-in for the stage's motion, to judge a moving picture)
+    if (params.has('sweep')) {
+      const t1 = performance.now();
+      const loop = () => {
+        const t = (performance.now() - t1) / 1000;
+        viewer.setJoint('J1', 25 * Math.sin(t * 0.6));
+        viewer.setJoint('J4', 40 + 20 * Math.sin(t * 0.9));
+        viewer.setJoint('J6', -30 + 25 * Math.sin(t * 0.7));
+        requestAnimationFrame(loop);
+      };
+      loop();
+    }
+  }
+</script>
+</body>
+</html>
