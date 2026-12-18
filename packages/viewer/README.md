@@ -72,13 +72,18 @@ Behaviour worth knowing:
   The desk is hidden.
   The rig is sized from the product's rest bounds, so it holds still while
   the arm moves. Defined once in `crates/vcad-viewer-wasm/src/studio.rs`.
-- **Then it refines.** The 64-sample settle is sized to finish in about
-  3 s, so it is traced well under the canvas's resolution and stretched.
-  Once it is done the picture is traced again at the largest size whose
-  pass costs about 150 ms (priced from the settle's own timing; 1168×976 on
-  an M-series Mac against the settle's 480×400), hidden until it has 64
-  samples, then shown as it goes on to 256 (about 30 s there). Any change
-  drops straight back to drafting; `stats.refineSize` reports the size.
+- **Then it refines.** The settle is only a bridge: 16 samples at a size
+  that finishes in about 0.6 s, shown from its 5th pass. Then the picture
+  is traced again at the largest size whose pass costs about 200 ms
+  (priced from the settle's own timing; above the canvas's CSS resolution
+  on an M-series Mac), shown from 8 samples (about 1.5 s after letting go)
+  and on to 256. Any change drops straight back to drafting;
+  `stats.refineSize` reports the size.
+- **The tracer's budget.** On an M-series Mac a pixel-sample costs about
+  110 ns whatever the path depth (1 to 6 bounces measured the same), so a
+  960×800 frame of one sample is about 84 ms. Moving frames are therefore
+  traced well under canvas resolution; that is the tracer's ceiling, not a
+  setting.
 - **Moving pictures are fresh.** While things keep moving (a drag, a grab,
   the motion loop) every frame shown is traced from scratch from 2 samples
   and denoised on its own: nothing is carried over from the frame before, so

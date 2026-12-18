@@ -12,8 +12,9 @@
 
 const DEG = Math.PI / 180;
 
-// Samples per pixel a still picture is accumulated to.
-const SETTLE_SAMPLES = 64;
+// Samples per pixel the quick settle is accumulated to: only a bridge to
+// the refine, which is sharper and is shown from REFINE_SHOWN_FROM.
+const SETTLE_SAMPLES = 16;
 // How long after the last change (and with the pointer up) settling starts.
 const SETTLE_DELAY_MS = 100;
 // Full-resolution passes traced before the first one is shown: the draft
@@ -28,7 +29,7 @@ const DRAFT_BURST = 4; // samples in a draft frame when no pointer is down
 const MOVING_SAMPLES = 2;
 // What a draft pass should cost, and what settling should cost in all.
 const DRAFT_BUDGET_MS = 26;
-const SETTLE_BUDGET_MS = 3000;
+const SETTLE_BUDGET_MS = 600;
 const SETTLE_TICK_MS = 48; // how long a batch of settle passes may hold the queue
 const MIN_DRAFT_PIXELS = 30_000;
 const MIN_SETTLE_PIXELS = 110_000;
@@ -41,7 +42,10 @@ const SETTLE_COST_OVER_DRAFT = 1.7;
 // REFINE_SAMPLES. Its size is the largest whose one pass costs about
 // REFINE_PASS_MS, so an interaction never waits on more than that.
 const REFINE_SAMPLES = 256;
-const REFINE_PASS_MS = 150;
+const REFINE_PASS_MS = 200;
+// The refine replaces the settle once it has this many samples: with every
+// frame denoised, a sharper picture at 8 beats a softer one at 16.
+const REFINE_SHOWN_FROM = 8;
 const ORBIT_DEG_PER_PX = 0.35;
 
 // ---------------------------------------------------------------- boot
@@ -998,7 +1002,7 @@ class Viewer {
   // settle: once nothing has changed for SETTLE_DELAY_MS and the pointer is
   //         up, accumulate SETTLE_SAMPLES at the settle size.
   // refine: then the same again nearer canvas resolution, shown once it has
-  //         SETTLE_SAMPLES, on to REFINE_SAMPLES.
+  //         REFINE_SHOWN_FROM, on to REFINE_SAMPLES.
   // idle:   nothing is scheduled at all until the next change.
 
   _invalidate() {
@@ -1142,7 +1146,7 @@ class Viewer {
       for (let i = 0; i < n; i++) {
         ++this.frame;
         // Hidden until it is no noisier than the settle it replaces.
-        const show = i === n - 1 && (!this.refineFresh || this.frame >= SETTLE_SAMPLES);
+        const show = i === n - 1 && (!this.refineFresh || this.frame >= REFINE_SHOWN_FROM);
         last = this.renderer.render(this.frame, show);
       }
       await last;
