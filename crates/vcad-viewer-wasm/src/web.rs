@@ -1283,6 +1283,21 @@ impl Renderer {
         self.rig.set_material_base(base);
     }
 
+    /// Set one material's finish in the raster tier, by its index in the
+    /// table [`Renderer::load_scene`] was given (colourways included):
+    /// positive a moulded grain (1 full), negative turned (-1 full), 0
+    /// smooth. The tracer ignores it.
+    #[wasm_bindgen(js_name = setFinish)]
+    pub fn set_finish(&mut self, material: u32, finish: f32) {
+        let Ok(ctx) = GpuContext::require() else {
+            return;
+        };
+        if let Some(r) = self.raster.as_ref() {
+            r.set_finish(&ctx.queue, material, finish);
+            self.pose_dirty = true;
+        }
+    }
+
     /// Place the camera: eye, target, vertical field of view in radians. Z is up.
     #[wasm_bindgen(js_name = setCamera)]
     #[allow(clippy::too_many_arguments)]

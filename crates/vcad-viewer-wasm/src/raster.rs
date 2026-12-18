@@ -1287,6 +1287,19 @@ impl Raster {
         self.mats = Some(mats);
     }
 
+    /// Change one material's finish (its index in the table [`Self::set_scene`]
+    /// was given): positive a moulded grain, negative turned, 0 smooth.
+    pub fn set_finish(&self, queue: &wgpu::Queue, material: u32, finish: f32) {
+        let Some(mats) = self.mats.as_ref() else {
+            return;
+        };
+        let at = material as u64 * 32 + 12;
+        if at + 4 > mats.size() {
+            return;
+        }
+        queue.write_buffer(mats, at, bytemuck::bytes_of(&finish.clamp(-2.0, 2.0)));
+    }
+
     /// The size of the last frame drawn into `slot`, if any.
     pub fn size(&self, slot: usize) -> Option<(u32, u32)> {
         self.targets[slot].as_ref().map(|t| t.size)

@@ -697,6 +697,41 @@ class Viewer {
     this._applyColorway();
   }
 
+  /**
+   * A material's surface finish in the raster tier (the tracer ignores it):
+   * positive a moulded grain (1 full), negative turned, its highlight drawn
+   * out across grooves round the nearest joint axis (-1 full), 0 smooth.
+   * Applies to `colorway` (an id, or a list), or every colourway when
+   * left out. Returns the finish now set in the shown colourway.
+   */
+  setFinish(material, value, colorway) {
+    if (this.dead || !this.scene) return;
+    const { manifest } = this.scene;
+    const k = manifest.materials.indexOf(material);
+    if (k < 0) return console.warn(`[vcad-viewer] this scene has no material "${material}"`);
+    const ways = Object.keys(manifest.colorways);
+    const want = colorway == null ? ways : [colorway].flat();
+    const finish = Math.max(-2, Math.min(2, Number(value) || 0));
+    for (const id of want) {
+      const w = ways.indexOf(id);
+      if (w < 0) {
+        console.warn(`[vcad-viewer] this scene has no colourway "${id}"`);
+        continue;
+      }
+      manifest.colorways[id][k][7] = finish;
+      this.renderer.setFinish(w * manifest.materials.length + k, finish);
+    }
+    this._invalidate();
+    return this.getFinish(material);
+  }
+
+  /** A material's finish in the shown colourway (see setFinish). */
+  getFinish(material) {
+    const m = this.scene?.manifest;
+    const k = m ? m.materials.indexOf(material) : -1;
+    return k < 0 ? undefined : (m.colorways[this._way()][k][7] ?? 0);
+  }
+
   setVariant(id) {
     if (this.dead || !this.scene) return;
     this.variant = id || null;
@@ -1506,6 +1541,8 @@ export async function createViewer(canvas, opts = {}) {
   return {
     setColorway: (id) => v.setColorway(id),
     setVariant: (id) => v.setVariant(id),
+    setFinish: (material, value, colorway) => v.setFinish(material, value, colorway),
+    getFinish: (material) => v.getFinish(material),
     setTool: (id) => v.setTool(id),
     loadScene: (url) => v.loadScene(url),
     setView: (az, el) => v.setView(az, el),
