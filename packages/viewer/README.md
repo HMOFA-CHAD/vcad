@@ -55,13 +55,6 @@ Behaviour worth knowing:
   samples into the first frame it shows; a stream of them (a joint on a
   slider) is treated like a drag. Nothing moves on its own unless `play()` is
   called, and `play()` refuses under `prefers-reduced-motion`.
-- **Moving pictures are blended.** While things keep moving (a drag, a grab,
-  the motion loop) each 1-sample pass is traced as a second frame with a fresh
-  seed, so the tracer's own edge-aware filter runs on it, and what is shown is
-  a running blend of those passes with the history clamped to each pixel's
-  neighbourhood (a TAA without motion vectors: soft in motion, never smeared
-  far). The draft size is held while moving, since a new size drops the
-  history. Once still, the normal settle takes over.
 - **Grabbing** solves damped least squares over every actuated joint but the
   tool roll, toward the point under the finger in the plane facing the camera,
   keeping the tool's axis where it was when grabbed and drawing each joint
@@ -79,11 +72,6 @@ Behaviour worth knowing:
   The desk is hidden.
   The rig is sized from the product's rest bounds, so it holds still while
   the arm moves. Defined once in `crates/vcad-viewer-wasm/src/studio.rs`.
-- **Moving pictures keep their shading.** While the camera or the arm
-  moves, each pass is blended into a history fetched from where each pixel's
-  surface was a pass ago (its world point carried back through its own
-  link's motion and the previous camera), then clipped to the new pass's
-  neighbourhood, so a turning arm does not smear.
 - **Then it refines.** The 64-sample settle is sized to finish in about
   3 s, so it is traced well under the canvas's resolution and stretched.
   Once it is done the picture is traced again at the largest size whose
@@ -91,14 +79,21 @@ Behaviour worth knowing:
   an M-series Mac against the settle's 480×400), hidden until it has 64
   samples, then shown as it goes on to 256 (about 30 s there). Any change
   drops straight back to drafting; `stats.refineSize` reports the size.
-- **Still frames are denoised.** Every settling or refining frame shown
-  goes through an edge-aware à-trous filter first (three 5×5 iterations),
+- **Moving pictures are fresh.** While things keep moving (a drag, a grab,
+  the motion loop) every frame shown is traced from scratch from 2 samples
+  and denoised on its own: nothing is carried over from the frame before, so
+  nothing trails. Its size is priced from the last settle's cost per
+  pixel-sample, to keep a frame near 26 ms. (The renderer's motion blend,
+  `setMotion`, is still there but the viewer no longer turns it on.)
+- **Every frame is denoised.** Every frame shown goes through an edge-aware
+  à-trous filter first (three 5×5 iterations),
   guided by the tracer's primary hits: taps never cross a change of part,
-  floor or backdrop, a turned normal or a depth step, and a pixel on such
-  an edge keeps its own average so edges stay anti-aliased. Its luminance
+  floor or backdrop, a turned normal or a depth step. Its luminance
   tolerance shrinks as 1/√samples. Backdrop pixels pass through, so the
   page colour is exact. `denoise: false` (demo: `?nodenoise`) shows the
-  bare average.
+  bare average. From 12 samples a pixel on an edge keeps its own average,
+  so settled edges stay anti-aliased; below that edges are mostly noise
+  and are filtered within their own surface like the rest.
 - **Settling drops sparkle.** A settling average drops sparkle as it lands: a sample brighter than 16 times its
   pixel's running mean is scaled down to that (kosm's outlier cap; on the
   stills this removes 70-90 % of the specks for mean ΔE under 0.1).

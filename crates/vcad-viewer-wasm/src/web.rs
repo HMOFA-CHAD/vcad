@@ -108,6 +108,8 @@ struct Target {
     /// blend reads the traced frame and `history[k]`, writes `history[1 -
     /// k]`, and the blit shows `history[1 - k]`.
     history: [wgpu::TextureView; 2],
+    /// Two `rgba16float` frames the denoise ping-pongs through.
+    scratch: [wgpu::TextureView; 2],
 }
 
 /// Motion blending: a running blend of the frames shown while things move.
@@ -134,7 +136,11 @@ struct Target {
 /// through untouched, which keeps the page exact. Nothing is written back
 /// into the average.
 const DENOISE_WGSL: &str = r#"
-struct D { step: i32, tris: u32, sigma_l: f32, pad: f32 }
+// composited: the source is the motion blend, already laid over the page, so
+// it is averaged as it is rather than premultiplied.
+// keep_edges: whether edge pixels keep their own average (see below); off
+// for a frame of a few samples, whose edges are mostly noise.
+struct D { step: i32, tris: u32, sigma_l: f32, composited: u32, keep_edges: u32, p0: u32, p1: u32, p2: u32 }
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> d: D;
@@ -155,6 +161,30 @@ fn surface_of(i: u32) -> u32 {
     }
     return id;
 }
+// An edge pixel: on the first iteration, a 3x3 tent across the edge, which
+// is the anti-aliasing a pixel straddling it should have anyway and takes
+// the grain off it; after that it is left alone. A partly covered pixel of a
+// composited (motion) source is averaged as is, a straight one premultiplied.
+fn edge(q: vec2<i32>, c: vec4<f32>, size: vec2<u32>) -> vec4<f32> {
+    if d.step != 1 { return c; }
+    var sum = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var t = 0; t < 9; t++) {
+        let o = vec2<i32>(t % 3 - 1, t / 3 - 1);
+        let p = clamp(q + o, vec2<i32>(0), vec2<i32>(size) - 1);
+        let s = textureLoad(src, p, 0);
+        let w = select(0.5, 1.0, o.x == 0) * select(0.5, 1.0, o.y == 0);
+        if d.composited != 0u {
+            sum += s * w;
+        } else {
+            sum += vec4<f32>(s.rgb * s.a, s.a) * w;
+        }
+        wsum += w;
+    }
+    let m = sum / wsum;
+    if d.composited != 0u { return m; }
+    return vec4<f32>(select(c.rgb, m.rgb / max(m.a, 1e-6), m.a > 1e-4), m.a);
+}
 fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -170,7 +200,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // A silhouette pixel's class is one jittered ray's: leave the part's
     // edge as the average has it.
-    if cid != GROUND && c.a < 0.98 {
+    if cid != GROUND && c.a < 0.98 && d.keep_edges != 0u {
         textureStore(out, q, c);
         return;
     }
@@ -178,11 +208,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Nor a pixel on any other edge (a part over a part, a seam): its
     // average holds the edge's anti-aliasing, which filtering each side on
     // its own would square off.
-    for (var t = 0; t < 9; t++) {
+    for (var t = 0; t < 9 && d.keep_edges != 0u; t++) {
         let p = clamp(q + vec2<i32>(t % 3 - 1, t / 3 - 1), vec2<i32>(0), vec2<i32>(size) - 1);
         let j = u32(p.y) * size.x + u32(p.x);
         if surface_of(j) != cid || dot(hits[j].xyz, ch.xyz) < 0.9 {
-            textureStore(out, q, c);
+            textureStore(out, q, edge(q, c, size));
             return;
         }
     }
@@ -202,7 +232,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let j = u32(p.y) * size.x + u32(p.x);
         if surface_of(j) != cid { continue; }
         let s = textureLoad(src, p, 0);
-        if cid != GROUND && s.a < 0.98 { continue; }
+        if cid != GROUND && s.a < 0.98 && d.keep_edges != 0u { continue; }
         let nh = hits[j];
         let wn = pow(max(dot(ch.xyz, nh.xyz), 0.0), 32.0);
         let r = length(vec2<f32>(f32(dx), f32(dy))) * f32(d.step);
@@ -219,7 +249,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let p = q + vec2<i32>(t % 5 - 2, t / 5 - 2) * d.step;
         let s = textureLoad(src, p, 0);
         let w = gw[t] * exp(-abs(luma(s.rgb) + s.a - ref_l) / d.sigma_l);
-        sum += vec4<f32>(s.rgb * s.a, s.a) * w;
+        if d.composited != 0u {
+            sum += s * w;
+        } else {
+            sum += vec4<f32>(s.rgb * s.a, s.a) * w;
+        }
         wsum += w;
     }
     if wsum <= 1e-8 {
@@ -227,6 +261,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let m = sum / wsum;
+    if d.composited != 0u {
+        textureStore(out, q, m);
+        return;
+    }
     let rgb = select(c.rgb, m.rgb / max(m.a, 1e-6), m.a > 1e-4);
     textureStore(out, q, vec4<f32>(rgb, m.a));
 }
@@ -235,6 +273,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// The denoise's luminance tolerance at one sample, in display units; it is
 /// divided by √samples. See [`DENOISE_WGSL`].
 const DENOISE_SIGMA: f32 = 0.4;
+
+/// From how many samples edge pixels keep their own average, which holds
+/// their anti-aliasing; below it they are mostly noise and are filtered
+/// within their surface like any other.
+const KEEP_EDGES_FROM: f32 = 12.0;
+
+/// The samples a motion-blended frame is treated as holding, for the
+/// denoise's tolerance: the blend keeps about 1/0.15 frames.
+const MOTION_SAMPLES: f32 = 4.0;
 
 const TAA_WGSL: &str = r#"
 struct Cam { pos: vec4<f32>, fwd: vec4<f32>, right: vec4<f32>, up: vec4<f32> }
@@ -738,7 +785,7 @@ impl Renderer {
         let denoise_params = [0, 1, 2].map(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("viewer denoise"),
-                size: 16,
+                size: 32,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -1157,8 +1204,7 @@ impl Renderer {
             state.set_write_hits(true);
         }
         // A still frame that is shown is denoised, guided by its primary hits.
-        let denoising =
-            present && !self.motion && self.denoise_on && self.tri_instance_buf.is_some();
+        let denoising = present && self.denoise_on && self.tri_instance_buf.is_some();
         if denoising {
             state.set_write_hits(true);
         }
@@ -1329,17 +1375,35 @@ impl Renderer {
                 .tri_instance_buf
                 .as_ref()
                 .ok_or_else(|| js_err("no triangle table"))?;
-            let sigma = DENOISE_SIGMA / (frame as f32).sqrt();
+            // The motion blend holds about MOTION_SAMPLES samples' worth.
+            let samples = if self.motion {
+                MOTION_SAMPLES
+            } else {
+                frame as f32
+            };
+            let sigma = DENOISE_SIGMA / samples.sqrt();
             let tris = self.tri_instance.len() as u32;
-            // Target -> history[0] -> history[1] -> history[0].
+            let composited = self.motion as u32;
+            // What would be shown -> scratch[0] -> scratch[1] -> scratch[0];
+            // the motion history itself is left as it was.
             let io = [
-                (&target.view, &target.history[0]),
-                (&target.history[0], &target.history[1]),
-                (&target.history[1], &target.history[0]),
+                (shown, &target.scratch[0]),
+                (&target.scratch[0], &target.scratch[1]),
+                (&target.scratch[1], &target.scratch[0]),
             ];
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
             for (it, (src, dst)) in io.iter().enumerate() {
-                let u: [u32; 4] = [1 << it, tris, sigma.to_bits(), 0];
+                let keep_edges = (samples >= KEEP_EDGES_FROM) as u32;
+                let u: [u32; 8] = [
+                    1 << it,
+                    tris,
+                    sigma.to_bits(),
+                    composited,
+                    keep_edges,
+                    0,
+                    0,
+                    0,
+                ];
                 ctx.queue
                     .write_buffer(&self.denoise_params[it], 0, bytemuck::cast_slice(&u));
                 let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1378,7 +1442,7 @@ impl Renderer {
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
             ctx.queue.submit(Some(encoder.finish()));
-            shown = &target.history[0];
+            shown = &target.scratch[0];
         }
         if present {
             self.write_blit_uniform(ctx, self.motion && self.taa_latest.is_some());
@@ -1469,7 +1533,7 @@ impl Renderer {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let history_tex: Vec<wgpu::Texture> = (0..2)
+        let history_tex: Vec<wgpu::Texture> = (0..4)
             .map(|_| {
                 ctx.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("viewer taa history"),
@@ -1492,12 +1556,13 @@ impl Renderer {
             .iter()
             .map(|t| t.create_view(&Default::default()))
             .collect();
-        let [h0, h1]: [wgpu::TextureView; 2] = history.try_into().expect("two");
+        let [h0, h1, s0, s1]: [wgpu::TextureView; 4] = history.try_into().expect("four");
         self.taa_latest = None;
         self.target = Some(Target {
             view,
             size: (width, height),
             history: [h0, h1],
+            scratch: [s0, s1],
         });
     }
 }

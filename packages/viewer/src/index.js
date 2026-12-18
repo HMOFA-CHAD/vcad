@@ -22,6 +22,10 @@ const SETTLE_HIDDEN_PASSES = 12;
 // While the pointer is held still, the draft keeps accumulating up to this.
 const DRAFT_SAMPLES = 12;
 const DRAFT_BURST = 4; // samples in a draft frame when no pointer is down
+// While things move each frame shown is traced fresh from this many samples
+// and denoised on its own: nothing is carried from frame to frame, so
+// nothing trails.
+const MOVING_SAMPLES = 2;
 // What a draft pass should cost, and what settling should cost in all.
 const DRAFT_BUDGET_MS = 26;
 const SETTLE_BUDGET_MS = 3000;
@@ -502,7 +506,7 @@ class Viewer {
     });
     const look = manifest.look ?? {};
     const lights = new Float32Array((look.lights ?? []).flatMap((l) => [...l.center, ...l.u, ...l.v, ...l.emission]));
-    const [w, h] = this._draftSize();
+    const [w, h] = this._draftSize(DRAFT_BURST);
     this.renderer.loadScene(
       full(nodes, manifest.slabs.nodes.capacity),
       full(triangles, manifest.slabs.triangles.capacity),
@@ -822,9 +826,20 @@ class Viewer {
     return k === 1 ? [width, height] : [snap(width), snap(height)];
   }
 
-  _draftSize() {
-    const guess = this.msPerPixel ? DRAFT_BUDGET_MS / this.msPerPixel : 110_000;
-    return this._fit(Math.max(MIN_DRAFT_PIXELS, Math.min(guess, this._settlePixels())));
+  // The draft size for frames of `n` samples. A size within a quarter of the
+  // current one is kept, so a drag does not reallocate on every wobble of
+  // the estimate.
+  _draftSize(n) {
+    // Priced from the last settle's cost per pixel-sample once there is one:
+    // a draft pass's own timing carries fixed per-frame costs (denoise, blit,
+    // present) that read as dearer pixels the smaller the frame gets.
+    const [sw, sh] = this.stats.settleSize ?? [0, 0];
+    const perSample = this.stats.settleMs && sw ? this.stats.settleMs / (SETTLE_SAMPLES * sw * sh) : this.msPerPixel;
+    const guess = perSample ? DRAFT_BUDGET_MS / (perSample * n) : 110_000 / n;
+    const want = Math.max(MIN_DRAFT_PIXELS, Math.min(guess, MAX_SETTLE_PIXELS));
+    const have = this.renderSize[0] * this.renderSize[1];
+    if (have && Math.abs(want - have) < have * 0.25) return this.renderSize;
+    return this._fit(want);
   }
 
   _settlePixels() {
@@ -1040,20 +1055,13 @@ class Viewer {
         return this.pointer ? false : SETTLE_DELAY_MS;
       }
       const moving = !!(this.pointer || this.hand || this.stream);
-      // A new size drops the motion history: keep the size while things keep moving.
-      if (this.frame === 0 && !(moving && this.motion)) this._setRenderSize(this._draftSize());
+      // While moving, each frame is MOVING_SAMPLES fresh samples, denoised. A
+      // change made from outside (a tool, a colour, a joint) has no such
+      // hurry: a few more go into the first frame it shows.
+      const n = moving ? MOVING_SAMPLES : Math.min(DRAFT_BURST, DRAFT_SAMPLES - this.frame);
+      if (this.frame === 0) this._setRenderSize(this._draftSize(n));
       this._applyCamera();
       const t0 = performance.now();
-      // Under the pointer one sample a frame keeps the picture moving. A change
-      // made from outside (a tool, a colour, a joint) has no such hurry: a few
-      // samples go into the first frame it shows, so it is not a burst of noise.
-      // While things keep moving, the frames shown are blended (Renderer.setMotion): one sample a frame
-      // on its own is static. Blending stays on until the settle takes over, so stopping is not a
-      // blurred -> grainy -> sharp pop.
-      // The first moving frame is a short burst, so the blend starts from a few samples rather than one.
-      const starting = moving && !this.motion;
-      if (starting) this.renderer.setMotion((this.motion = true));
-      const n = this.motion && !starting ? 1 : Math.min(DRAFT_BURST, DRAFT_SAMPLES - this.frame);
       let last;
       for (let i = 0; i < n; i++) last = this.renderer.render(++this.frame, i === n - 1);
       await last;
@@ -1069,6 +1077,7 @@ class Viewer {
       }
       this.stats.draftMs = ms;
       this.stats.draftSize = [...this.renderSize];
+      this.stats.msPerPixel = this.msPerPixel;
       if (!this.isReady) {
         this.isReady = true;
         this.emit('ready', { ...this.stats });
