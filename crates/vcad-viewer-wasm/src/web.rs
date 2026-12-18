@@ -380,9 +380,6 @@ const KEEP_EDGES_BY: f32 = 18.0;
 /// The raster tier's bounce, fitted to the traced frame's mean luminance
 /// over the product (the Pro, white, dark theme).
 const RASTER_BOUNCE: f32 = 0.09;
-/// The raster tier's floor-shadow blur, fitted to the traced shadow's
-/// spread (the Pro, light theme).
-const RASTER_SOFTNESS: f32 = 0.35;
 /// How unlike the sharp raster pixel (premultiplied display RGBA distance) a
 /// reduced trace's raster texel may be and still lend it its light.
 const TRANSFER_TOLERANCE: f32 = 0.15;
@@ -508,6 +505,7 @@ struct RasterParts {
     lights: Vec<kosm_render::gpu::GpuAreaLight>,
     fill: [f32; 3],
     floor: Option<(f32, f32)>,
+    focus: Option<([f32; 3], f32)>,
 }
 
 impl RasterParts {
@@ -533,18 +531,25 @@ impl RasterParts {
                 ([row(0), row(1), row(2)], shown)
             })
             .collect();
-        let (lights, fill, floor) = match studio {
+        let (lights, fill, floor, focus) = match studio {
             Some(st) => {
                 let az = (eye[1] - st.center[1]).atan2(eye[0] - st.center[0]);
-                (st.lights(az), st.theme.fill(), Some(st.shadow_fade()))
+                (
+                    st.lights(az),
+                    st.theme.fill(),
+                    Some(st.shadow_fade()),
+                    // The arm reaches past its rest bounds: some room.
+                    Some((st.center, 0.75 * st.diagonal)),
+                )
             }
-            None => (scene_lights.to_vec(), [0.2; 3], None),
+            None => (scene_lights.to_vec(), [0.2; 3], None, None),
         };
         RasterParts {
             rows,
             lights,
             fill,
             floor,
+            focus,
         }
     }
 
@@ -565,7 +570,7 @@ impl RasterParts {
             fill: self.fill,
             bounce: RASTER_BOUNCE,
             floor: self.floor,
-            softness: RASTER_SOFTNESS,
+            focus: self.focus,
         }
     }
 }

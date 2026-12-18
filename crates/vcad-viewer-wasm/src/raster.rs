@@ -27,7 +27,13 @@ pub const MAX_LIGHTS: usize = 4;
 const SAMPLES: u32 = 4;
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const UNIFORM_BYTES: u64 = 4 * (8 * 4 + 4 * 4 * MAX_LIGHTS as u64);
+const UNIFORM_BYTES: u64 = 4 * (8 * 4 + 4 * 4 * MAX_LIGHTS as u64 + 4 * 4 * CASTERS as u64);
+/// The lights that cast shadows onto the product itself: the key and the
+/// overhead panel (the two rims are thin strips low down, their shadows
+/// slight).
+const CASTERS: usize = 2;
+/// The casters' depth maps, texels a side.
+const CASTER_SIZE: u32 = 1024;
 
 const WGSL: &str = r#"
 struct Light { center: vec4<f32>, u: vec4<f32>, v: vec4<f32>, emission: vec4<f32> }
@@ -49,7 +55,12 @@ struct U {
     floor: vec4<f32>,
     pad: vec4<f32>,
     lights: array<Light, 4>,
+    // Each caster's view of the product: eye (w near), right and up scaled
+    // to uv per unit at unit depth (w far, and the light's half-size),
+    // forward (w 1 when it casts).
+    views: array<View, 2>,
 }
+struct View { eye: vec4<f32>, right: vec4<f32>, up: vec4<f32>, fwd: vec4<f32> }
 struct Tri {
     v0: vec3<f32>, n0: u32,
     v1: vec3<f32>, n1: u32,
@@ -134,8 +145,17 @@ fn corner(vi: u32) -> Corner {
 
 // The shadow map: the product flattened onto the floor (z = 0) from each
 // light's centre, light k into channel k, over the square of half-width
-// floor.z. Blurred afterwards into the penumbra an area light casts.
-struct S { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) k: u32 }
+// floor.z. One target takes the coverage, the other the blocker's height
+// as a share of the light's, both kept at their largest: the highest
+// blocker over a texel wins, since its edge is the one that throws the
+// penumbra out across the floor (a wall's top, not its foot). Blurred
+// afterwards into a pyramid of widths the floor reads its penumbra from.
+struct S {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) k: u32,
+    @location(1) f: f32,
+}
+struct SO { @location(0) cover: vec4<f32>, @location(1) low: vec4<f32> }
 
 @vertex fn vs_shadow(@builtin(vertex_index) vi: u32, @builtin(instance_index) k: u32) -> S {
     var o: S;
@@ -149,17 +169,55 @@ struct S { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) k:
     if h <= 1e-4 { return o; }
     let p = lc + (w - lc) * (lc.z / h);
     o.pos = vec4<f32>(p.xy / u.floor.z, 0.5, 1.0);
+    o.f = clamp(w.z / lc.z, 0.0, 0.98);
     return o;
 }
 
-@fragment fn fs_shadow(s: S) -> @location(0) vec4<f32> {
-    var m = vec4<f32>(0.0);
-    m[s.k] = 1.0;
-    return m;
+@fragment fn fs_shadow(s: S) -> SO {
+    var o: SO;
+    o.cover = vec4<f32>(0.0);
+    o.low = vec4<f32>(0.0);
+    o.cover[s.k] = 1.0;
+    o.low[s.k] = s.f;
+    return o;
 }
 
-@group(1) @binding(0) var occ: texture_2d<f32>;
+// A caster's depth map: the product seen from the light's centre, the
+// distance along its view stored linearly (as a share of near..far).
+struct LD { @builtin(position) pos: vec4<f32>, @location(0) d: f32 }
+@vertex fn vs_light(@builtin(vertex_index) vi: u32, @builtin(instance_index) k: u32) -> LD {
+    var o: LD;
+    o.pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    let c = corner(vi);
+    if !c.ok { return o; }
+    let view = u.views[k];
+    let e = c.world - view.eye.xyz;
+    let z = max(dot(e, view.fwd.xyz), 1e-4);
+    o.d = clamp((z - view.eye.w) / (view.right.w - view.eye.w), 0.0, 1.0);
+    o.pos = vec4<f32>(2.0 * dot(e, view.right.xyz), 2.0 * dot(e, view.up.xyz), o.d * z, z);
+    return o;
+}
+@fragment fn fs_light(i: LD) -> @builtin(frag_depth) f32 {
+    return i.d;
+}
+
+@group(1) @binding(0) var occ: texture_2d_array<f32>;
 @group(1) @binding(1) var occ_smp: sampler;
+@group(1) @binding(2) var lows: texture_2d_array<f32>;
+
+// The blur pyramid's widths, σ in texels: layer 0 the bare silhouette.
+const LEVELS: i32 = 6;
+const SIGMAS = array<f32, 6>(0.0, 2.0, 6.0, 18.0, 54.0, 160.0);
+
+// The (fractional) layer of the pyramid blurred by `sigma` texels.
+fn level_of(sigma: f32) -> f32 {
+    if sigma <= 2.0 { return max(sigma, 0.0) / 2.0; }
+    return min(1.0 + log(sigma / 2.0) / log(3.0), f32(LEVELS - 1));
+}
+
+fn layer(uv: vec2<f32>, l: i32) -> vec4<f32> {
+    return textureSampleLevel(occ, occ_smp, uv, l, 0.0);
+}
 
 struct F { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> }
 
@@ -180,11 +238,36 @@ struct F { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> }
     let fade = 1.0 - smoothstep(u.floor.x, u.floor.y, length(f.world.xy));
     if fade <= 0.0 { discard; }
     let uv = vec2<f32>(0.5 + 0.5 * f.world.x / u.floor.z, 0.5 - 0.5 * f.world.y / u.floor.z);
-    let o = textureSampleLevel(occ, occ_smp, uv, 0.0);
+    // The blockers' height near here: read where there is enough of them,
+    // a wider average where there is not.
+    let c3 = layer(uv, 3);
+    let c5 = layer(uv, 5);
+    let g3 = textureSampleLevel(lows, occ_smp, uv, 3, 0.0);
+    let g5 = textureSampleLevel(lows, occ_smp, uv, 5, 0.0);
+    let near = g3 / max(c3, vec4<f32>(1e-4));
+    let far = g5 / max(c5, vec4<f32>(1e-4));
+    let g = clamp(mix(far, near, clamp(c3 * 4.0, vec4<f32>(0.0), vec4<f32>(1.0))), vec4<f32>(0.0), vec4<f32>(0.98));
+    // Each light's penumbra: its half-size times h / (light height - h),
+    // a disc of that radius blurring as σ = radius / 2.
+    let per_texel = f32(textureDimensions(occ).x) / (2.0 * u.floor.z);
+    var o = vec4<f32>(0.0);
+    for (var k = 0; k < 4; k++) {
+        let L = u.lights[k];
+        let half = 0.5 * (length(L.u.xyz) + length(L.v.xyz));
+        let frac = g[k];
+        let sigma = 0.5 * half * frac / (1.0 - frac) * per_texel;
+        let l = level_of(sigma);
+        let l0 = i32(floor(l));
+        let l1 = min(l0 + 1, LEVELS - 1);
+        o[k] = mix(layer(uv, l0)[k], layer(uv, l1)[k], l - f32(l0));
+    }
     let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
     var open = u.floor.w;
-    // The sky is shut out about as much as the lights are, on average.
-    var lit = u.floor.w * (1.0 - 0.25 * (o.x + o.y + o.z + o.w));
+    // The sky is shut out about as much as the lights are, on average,
+    // and near the product by how much of the floor around is under it,
+    // seen from overhead (light 1): the room fill's contact shadow.
+    let around = 0.5 * (c3.y + layer(uv, 4).y);
+    var lit = u.floor.w * (1.0 - max(0.25 * (o.x + o.y + o.z + o.w), around));
     let count = u32(u.fill.w);
     for (var k = 0u; k < count; k++) {
         let L = u.lights[k];
@@ -203,6 +286,147 @@ struct F { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> }
 }
 
 const PI: f32 = 3.14159265;
+
+// Ambient occlusion, screen-space, at half the frame's size: a pass that
+// records each pixel's normal and distance along the view, one that counts
+// how much of a hemisphere of nearby points is behind the surfaces drawn,
+// and a blur that keeps to its own surface. u.pad: x the sampling radius
+// (world units), y and z one frame pixel in uv.
+@fragment fn fs_gbuf(i: V) -> @location(0) vec4<f32> {
+    var n = normalize(i.normal);
+    if dot(n, u.eye.xyz - i.world) < 0.0 { n = -n; }
+    return vec4<f32>(n, dot(i.world - u.eye.xyz, u.fwd.xyz));
+}
+
+struct Q { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vs_full(@builtin(vertex_index) i: u32) -> Q {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: Q;
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    return o;
+}
+
+@group(1) @binding(3) var ta: texture_2d<f32>;
+@group(1) @binding(4) var tb: texture_2d<f32>;
+@group(1) @binding(5) var ts: sampler;
+@group(1) @binding(6) var casters: texture_depth_2d_array;
+@group(1) @binding(7) var cmp: sampler_comparison;
+
+// How much of caster k's panel a point sees, PCSS style: the blockers
+// between it and the panel found in the depth map, their mean distance
+// giving the penumbra's width (the panel's half-size times 1/blocker -
+// 1/point, in the map's uv), then that much of the map compared.
+fn visibility(k: i32, p: vec3<f32>, n: vec3<f32>, spin: f32) -> f32 {
+    let view = u.views[k];
+    if view.fwd.w < 0.5 { return 1.0; }
+    let near = view.eye.w;
+    let far = view.right.w;
+    let half = view.up.w;
+    let q = p + n * (0.004 * (far - near));
+    let e = q - view.eye.xyz;
+    let z = dot(e, view.fwd.xyz);
+    if z <= near { return 1.0; }
+    let uv = vec2<f32>(0.5 + dot(e, view.right.xyz) / z, 0.5 - dot(e, view.up.xyz) / z);
+    let zr = (z - near) / (far - near);
+    let scale = length(view.right.xyz);
+    let size = f32(textureDimensions(casters).x);
+    let search = scale * half * (1.0 / near - 1.0 / z);
+    var sum = 0.0;
+    var found = 0.0;
+    let taps = 12;
+    for (var i = 0; i < taps; i++) {
+        let r = sqrt((f32(i) + 0.5) / f32(taps));
+        let a = f32(i) * 2.3999632 + spin;
+        let at = uv + search * r * vec2<f32>(cos(a), sin(a));
+        let texel = clamp(vec2<i32>(at * size), vec2<i32>(0), vec2<i32>(i32(size) - 1));
+        let d = textureLoad(casters, texel, k, 0);
+        if d < zr - 0.002 {
+            sum += d;
+            found += 1.0;
+        }
+    }
+    if found < 0.5 { return 1.0; }
+    let zb = near + (sum / found) * (far - near);
+    let pen = max(scale * half * (1.0 / zb - 1.0 / z), 1.5 / size);
+    var lit = 0.0;
+    let pcf = 16;
+    for (var i = 0; i < pcf; i++) {
+        let r = sqrt((f32(i) + 0.5) / f32(pcf));
+        let a = f32(i) * 2.3999632 + spin;
+        let at = uv + pen * r * vec2<f32>(cos(a), sin(a));
+        lit += textureSampleCompareLevel(casters, cmp, at, k, zr - 0.002);
+    }
+    return lit / f32(pcf);
+}
+
+fn world_at(uv: vec2<f32>, z: f32) -> vec3<f32> {
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return u.eye.xyz + z * (u.fwd.xyz + ndc.x * u.eye.w * u.fwd.w * u.right.xyz + ndc.y * u.eye.w * u.up.xyz);
+}
+
+@fragment fn fs_ao(q: Q) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(ta));
+    let g = textureLoad(ta, vec2<i32>(q.pos.xy), 0);
+    if g.w <= 0.0 { return vec4<f32>(1.0); }
+    let p = world_at(q.uv, g.w);
+    let n = g.xyz;
+    let r = u.pad.x;
+    // A frame about the normal, turned per pixel through all sixteen turns
+    // of a 4x4 tile, which the blur's 4x4 window then averages back out.
+    let t0 = normalize(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.7) - n * select(n.x, n.y, abs(n.x) > 0.7));
+    let b0 = cross(n, t0);
+    let bayer = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+    let cell = vec2<u32>(q.pos.xy) % vec2<u32>(4u);
+    let spin = 6.2831853 * (bayer[cell.y * 4u + cell.x] + 0.5) / 16.0;
+    let t = cos(spin) * t0 + sin(spin) * b0;
+    let b = cross(n, t);
+    var occ = 0.0;
+    let taps = 16;
+    for (var i = 0; i < taps; i++) {
+        let fi = (f32(i) + 0.5) / f32(taps);
+        // Cosine-weighted directions on a golden-angle spiral, reaching
+        // further out the further along.
+        let a = f32(i) * 2.3999632;
+        let s = sqrt(fi);
+        let d = s * cos(a) * t + s * sin(a) * b + sqrt(1.0 - fi) * n;
+        let reach = r * mix(0.15, 1.0, fi * fi);
+        let w = p + n * (0.02 * r) + d * reach;
+        let e = w - u.eye.xyz;
+        let z = dot(e, u.fwd.xyz);
+        if z <= 0.0 { continue; }
+        let sx = dot(e, u.right.xyz) / (z * u.eye.w * u.fwd.w);
+        let sy = dot(e, u.up.xyz) / (z * u.eye.w);
+        let suv = vec2<f32>(0.5 + 0.5 * sx, 0.5 - 0.5 * sy);
+        if any(suv < vec2<f32>(0.0)) || any(suv > vec2<f32>(1.0)) { continue; }
+        let sz = textureLoad(ta, vec2<i32>(suv * dims), 0).w;
+        if sz <= 0.0 || sz >= z - 0.01 * r { continue; }
+        // Only what is near counts: a surface far in front shuts out none.
+        occ += clamp(1.0 - (z - sz - r) / r, 0.0, 1.0);
+    }
+    let ao = clamp(1.0 - AO_STRENGTH * occ / f32(taps), 0.0, 1.0);
+    return vec4<f32>(ao, visibility(0, p, n, spin), visibility(1, p, n, spin), 1.0);
+}
+
+@fragment fn fs_ao_blur(q: Q) -> @location(0) vec4<f32> {
+    let c = vec2<i32>(q.pos.xy);
+    let dims = vec2<i32>(textureDimensions(ta));
+    let g = textureLoad(tb, c, 0);
+    if g.w <= 0.0 { return vec4<f32>(1.0); }
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var y = -2; y <= 1; y++) {
+        for (var x = -2; x <= 1; x++) {
+            let at = clamp(c + vec2<i32>(x, y), vec2<i32>(0), dims - 1);
+            let h = textureLoad(tb, at, 0);
+            if h.w <= 0.0 { continue; }
+            let w = exp(-abs(h.w - g.w) / (0.02 * g.w)) * max(dot(h.xyz, g.xyz), 0.0);
+            acc += w * textureLoad(ta, at, 0);
+            wsum += w;
+        }
+    }
+    return acc / max(wsum, 1e-4);
+}
 
 fn agx(x: vec3<f32>) -> vec3<f32> {
     let inset = mat3x3<f32>(
@@ -227,6 +451,10 @@ fn agx(x: vec3<f32>) -> vec3<f32> {
     return clamp(pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+const AO_DIRECT: f32 = 0.6;
+const DIRECT_GAIN: f32 = 1.0;
+const AO_STRENGTH: f32 = 1.6;
+
 fn ggx_d(nh: f32, a: f32) -> f32 {
     let a2 = a * a;
     let d = nh * nh * (a2 - 1.0) + 1.0;
@@ -238,7 +466,31 @@ fn smith(nv: f32, nl: f32, a: f32) -> f32 {
     return (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
 }
 
+// The half-size occlusion at this pixel: its four nearest texels, each
+// as far as it lies on this surface (by distance along the view).
+fn ao_at(pos: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
+    let z = dot(world - u.eye.xyz, u.fwd.xyz);
+    let dims = vec2<i32>(textureDimensions(ta));
+    let x = pos * u.pad.yz * vec2<f32>(dims) - 0.5;
+    let i0 = vec2<i32>(floor(x));
+    let f = fract(x);
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var j = 0; j < 4; j++) {
+        let o = vec2<i32>(j % 2, j / 2);
+        let q = clamp(i0 + o, vec2<i32>(0), dims - 1);
+        let gz = textureLoad(tb, q, 0).w;
+        let bw = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let w = (bw + 1e-3) * select(exp(-abs(gz - z) / (0.01 * z)), 0.0, gz <= 0.0);
+        acc += w * textureLoad(ta, q, 0);
+        wsum += w;
+    }
+    return select(vec4<f32>(1.0), acc / wsum, wsum > 1e-6);
+}
+
 @fragment fn fs(i: V) -> @location(0) vec4<f32> {
+    let shade = ao_at(i.pos.xy, i.world);
+    let ao = shade.x;
     let m = mats[i.material];
     let albedo = m.color.rgb;
     let metallic = m.params.x;
@@ -263,9 +515,13 @@ fn smith(nv: f32, nl: f32, a: f32) -> f32 {
         let area = 4.0 * length(cross(L.u.xyz, L.v.xyz));
         let cos_l = abs(dot(ln, l));
         surround += L.emission.rgb * area * cos_l / dist2;
+        var seen = 1.0;
+        if k == 0u { seen = shade.y; }
+        if k == 1u { seen = shade.z; }
         if nl <= 0.0 { continue; }
-        // Irradiance from the panel, as a point at its centre.
-        let e = L.emission.rgb * area * cos_l / dist2 * nl;
+        // Irradiance from the panel, as a point at its centre, as much of
+        // it as is not shut out.
+        let e = L.emission.rgb * area * cos_l / dist2 * nl * seen;
         // The panel's size widens the highlight (Karis' sphere-light trick).
         let size = sqrt(area) * 0.5;
         let a = clamp(rough * rough + size / (2.0 * dist), 0.0, 1.0);
@@ -278,9 +534,14 @@ fn smith(nv: f32, nl: f32, a: f32) -> f32 {
     }
     // What the tracer gets from bounces: the light the panels put on the
     // scene, returned from all around, plus the room fill.
-    let around = u.fill.rgb + u.misc.w * surround / PI;
+    // The panels are as big as the product, so what shuts out the room
+    // shuts out much of them too.
+    c *= mix(1.0, ao, AO_DIRECT) * DIRECT_GAIN;
+    // The room fill comes from above the floor only (the catcher is
+    // black), so a face sees as much of it as it sees of the upper sky.
+    let around = u.fill.rgb * (0.5 + 0.5 * n.z) + u.misc.w * surround / PI;
     let fe = f0 + (1.0 - f0) * pow(1.0 - nv, 5.0) * (1.0 - rough);
-    c += around * (diffuse * (1.0 - fe) + fe);
+    c += ao * around * (diffuse * (1.0 - fe) + fe);
     return vec4<f32>(pow(agx(c), vec3<f32>(1.0 / 2.2)), 1.0);
 }
 "#;
@@ -290,6 +551,8 @@ const BLUR_WGSL: &str = r#"
 @group(0) @binding(1) var smp: sampler;
 // xy one tap's step in uv.
 @group(0) @binding(2) var<uniform> step: vec4<f32>;
+@group(0) @binding(3) var src2: texture_2d<f32>;
+struct O { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> }
 struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -298,22 +561,32 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
     o.uv = vec2<f32>(p.x, 1.0 - p.y);
     return o;
 }
-@fragment fn fs(v: V) -> @location(0) vec4<f32> {
-    var acc = vec4<f32>(0.0);
+@fragment fn fs(v: V) -> O {
+    var a = vec4<f32>(0.0);
+    var b = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var i = -6; i <= 6; i++) {
         let x = f32(i) / 3.0;
         let w = exp(-0.5 * x * x);
-        acc += w * textureSampleLevel(src, smp, v.uv + step.xy * f32(i), 0.0);
+        let at = v.uv + step.xy * f32(i);
+        a += w * textureSampleLevel(src, smp, at, 0.0);
+        b += w * textureSampleLevel(src2, smp, at, 0.0);
         wsum += w;
     }
-    return acc / wsum;
+    var o: O;
+    o.a = a / wsum;
+    o.b = b / wsum;
+    return o;
 }
 "#;
 
 /// The shadow map's size, texels a side.
 const SHADOW_SIZE: u32 = 512;
-const SHADOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The blur pyramid's widths, σ in texels (as `SIGMAS` in the shader):
+/// each layer the last blurred further, by taps no further apart than the
+/// blur already there, so they never draw ghost copies.
+const SIGMAS: [f32; 6] = [0.0, 2.0, 6.0, 18.0, 54.0, 160.0];
+const SHADOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// One frame's worth of what the raster pass draws from.
 pub struct Frame<'a> {
@@ -335,8 +608,10 @@ pub struct Frame<'a> {
     pub bounce: f32,
     /// The catcher floor's shadow fade radii, if there is a floor.
     pub floor: Option<(f32, f32)>,
-    /// The shadow's blur, a fraction of the fade's outer radius.
-    pub softness: f32,
+    /// A sphere (centre, radius) the product stays inside, which the
+    /// casters' depth maps are fitted to; without one nothing casts onto
+    /// the product.
+    pub focus: Option<([f32; 3], f32)>,
 }
 
 struct Targets {
@@ -344,6 +619,24 @@ struct Targets {
     msaa: wgpu::TextureView,
     depth: wgpu::TextureView,
     resolve: wgpu::TextureView,
+    /// Half size: normal and view distance, its depth, the occlusion and
+    /// the occlusion blurred.
+    gbuf: wgpu::TextureView,
+    gdepth: wgpu::TextureView,
+    ao: wgpu::TextureView,
+    ao_blur: wgpu::TextureView,
+}
+
+const GBUF: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const AO: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The occlusion's reach, a share of the focus sphere's radius (0.75 of
+/// the product's diagonal in the studio).
+const AO_RADIUS: f32 = 0.16;
+
+struct ShadowMap {
+    layers: Vec<wgpu::TextureView>,
+    scratch: wgpu::TextureView,
+    all: wgpu::TextureView,
 }
 
 /// The raster pass; see the module docs.
@@ -352,11 +645,23 @@ pub struct Raster {
     shadow_pipeline: wgpu::RenderPipeline,
     floor_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
+    gbuf_pipeline: wgpu::RenderPipeline,
+    ao_pipeline: wgpu::RenderPipeline,
+    ao_blur_pipeline: wgpu::RenderPipeline,
+    pair_layout: wgpu::BindGroupLayout,
     blur_layout: wgpu::BindGroupLayout,
+    light_pipeline: wgpu::RenderPipeline,
+    /// The casters' depth maps: one view per layer to draw into, all of
+    /// them to read from, and the comparing sampler.
+    caster_layers: Vec<wgpu::TextureView>,
+    casters: wgpu::TextureView,
+    compare: wgpu::Sampler,
     floor_layout: wgpu::BindGroupLayout,
-    blur_steps: [wgpu::Buffer; 2],
+    blur_steps: Vec<[wgpu::Buffer; 2]>,
+    /// Per map (coverage, lowness): each pyramid layer, the scratch layer
+    /// a pass blurs across into, and all layers as one array.
+    maps: [ShadowMap; 2],
     sampler: wgpu::Sampler,
-    shadow: [wgpu::TextureView; 2],
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     tris: Option<wgpu::Buffer>,
@@ -402,7 +707,7 @@ impl Raster {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -411,6 +716,16 @@ impl Raster {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -444,6 +759,16 @@ impl Raster {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let blur_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -474,7 +799,7 @@ impl Raster {
                     layout: &wgpu::PipelineLayout,
                     vs: &str,
                     fs: &str,
-                    target: wgpu::ColorTargetState,
+                    targets: &[Option<wgpu::ColorTargetState>],
                     depth: Option<wgpu::DepthStencilState>,
                     multisample: wgpu::MultisampleState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -489,7 +814,7 @@ impl Raster {
                 fragment: Some(wgpu::FragmentState {
                     module,
                     entry_point: Some(fs),
-                    targets: &[Some(target)],
+                    targets,
                     compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState::default(),
@@ -499,12 +824,134 @@ impl Raster {
                 cache: None,
             })
         };
-        let pipeline = pipe(
+        let pair_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let pair_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewer raster ao"),
+            entries: &[
+                pair_entry(3),
+                pair_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let light_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("viewer raster caster"),
+            layout: Some(&pipeline_layout(&[&layout])),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_light"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_light"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(depth(true)),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let caster_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer raster casters"),
+            size: wgpu::Extent3d {
+                width: CASTER_SIZE,
+                height: CASTER_SIZE,
+                depth_or_array_layers: CASTERS as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let caster_layers = (0..CASTERS as u32)
+            .map(|l| {
+                caster_tex.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: l,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let casters = caster_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let compare = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("viewer raster casters"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let gbuf_pipeline = pipe(
             &module,
             &pipeline_layout(&[&layout]),
             "vs",
+            "fs_gbuf",
+            &[Some(GBUF.into())],
+            Some(depth(true)),
+            Default::default(),
+        );
+        let ao_pipeline = pipe(
+            &module,
+            &pipeline_layout(&[&layout, &pair_layout]),
+            "vs_full",
+            "fs_ao",
+            &[Some(AO.into())],
+            None,
+            Default::default(),
+        );
+        let ao_blur_pipeline = pipe(
+            &module,
+            &pipeline_layout(&[&layout, &pair_layout]),
+            "vs_full",
+            "fs_ao_blur",
+            &[Some(AO.into())],
+            None,
+            Default::default(),
+        );
+        let pipeline = pipe(
+            &module,
+            &pipeline_layout(&[&layout, &pair_layout]),
+            "vs",
             "fs",
-            COLOR.into(),
+            &[Some(COLOR.into())],
             Some(depth(true)),
             msaa,
         );
@@ -513,7 +960,7 @@ impl Raster {
             &pipeline_layout(&[&layout, &floor_layout]),
             "vs_floor",
             "fs_floor",
-            COLOR.into(),
+            &[Some(COLOR.into())],
             Some(depth(false)),
             msaa,
         );
@@ -522,19 +969,20 @@ impl Raster {
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Max,
         };
+        let maxed = wgpu::ColorTargetState {
+            format: SHADOW,
+            blend: Some(wgpu::BlendState {
+                color: max,
+                alpha: max,
+            }),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
         let shadow_pipeline = pipe(
             &module,
             &pipeline_layout(&[&layout]),
             "vs_shadow",
             "fs_shadow",
-            wgpu::ColorTargetState {
-                format: SHADOW,
-                blend: Some(wgpu::BlendState {
-                    color: max,
-                    alpha: max,
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            },
+            &[Some(maxed.clone()), Some(maxed)],
             None,
             Default::default(),
         );
@@ -543,18 +991,18 @@ impl Raster {
             &pipeline_layout(&[&blur_layout]),
             "vs",
             "fs",
-            SHADOW.into(),
+            &[Some(SHADOW.into()), Some(SHADOW.into())],
             None,
             Default::default(),
         );
-        let shadow_tex = || {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
+        let shadow_map = || {
+            let tex = |layers: u32| {
+                device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("viewer raster shadow"),
                     size: wgpu::Extent3d {
                         width: SHADOW_SIZE,
                         height: SHADOW_SIZE,
-                        depth_or_array_layers: 1,
+                        depth_or_array_layers: layers,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
@@ -564,7 +1012,27 @@ impl Raster {
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
-                .create_view(&Default::default())
+            };
+            let pyramid = tex(SIGMAS.len() as u32);
+            let layers = (0..SIGMAS.len() as u32)
+                .map(|l| {
+                    pyramid.create_view(&wgpu::TextureViewDescriptor {
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        base_array_layer: l,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let all = pyramid.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            ShadowMap {
+                layers,
+                scratch: tex(1).create_view(&Default::default()),
+                all,
+            }
         };
         let step = || {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -591,11 +1059,19 @@ impl Raster {
             shadow_pipeline,
             floor_pipeline,
             blur_pipeline,
+            gbuf_pipeline,
+            ao_pipeline,
+            ao_blur_pipeline,
+            pair_layout,
             blur_layout,
+            light_pipeline,
+            caster_layers,
+            casters,
+            compare,
             floor_layout,
-            blur_steps: [step(), step()],
+            blur_steps: (1..SIGMAS.len()).map(|_| [step(), step()]).collect(),
+            maps: [shadow_map(), shadow_map()],
             sampler,
-            shadow: [shadow_tex(), shadow_tex()],
             layout,
             uniform,
             tris: None,
@@ -668,7 +1144,8 @@ impl Raster {
 
     fn ensure_targets(&mut self, device: &wgpu::Device, slot: usize, size: (u32, u32)) {
         if self.targets[slot].as_ref().is_none_or(|t| t.size != size) {
-            let tex = |label, format, samples, usage| {
+            let half = (size.0.div_ceil(2), size.1.div_ceil(2));
+            let tex = |label, format, samples, usage, size: (u32, u32)| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
                         label: Some(label),
@@ -687,16 +1164,16 @@ impl Raster {
                     .create_view(&Default::default())
             };
             let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            let both = attach | wgpu::TextureUsages::TEXTURE_BINDING;
             self.targets[slot] = Some(Targets {
                 size,
-                msaa: tex("viewer raster msaa", COLOR, SAMPLES, attach),
-                depth: tex("viewer raster depth", DEPTH, SAMPLES, attach),
-                resolve: tex(
-                    "viewer raster resolve",
-                    COLOR,
-                    1,
-                    attach | wgpu::TextureUsages::TEXTURE_BINDING,
-                ),
+                msaa: tex("viewer raster msaa", COLOR, SAMPLES, attach, size),
+                depth: tex("viewer raster depth", DEPTH, SAMPLES, attach, size),
+                resolve: tex("viewer raster resolve", COLOR, 1, both, size),
+                gbuf: tex("viewer raster gbuf", GBUF, 1, both, half),
+                gdepth: tex("viewer raster gdepth", DEPTH, 1, attach, half),
+                ao: tex("viewer raster ao", AO, 1, both, half),
+                ao_blur: tex("viewer raster ao blur", AO, 1, both, half),
             });
         }
     }
@@ -785,12 +1262,65 @@ impl Raster {
         let (r0, r1) = frame.floor.unwrap_or((0.0, 1.0));
         let fill_lum = 0.2126 * frame.fill[0] + 0.7152 * frame.fill[1] + 0.0722 * frame.fill[2];
         u[24..28].copy_from_slice(&[r0, r1, r1, std::f32::consts::PI * fill_lum]);
+        // The occlusion's reach, from the size of the product.
+        let reach = frame.focus.map_or(0.0, |(_, r)| r);
+        u[28..32].copy_from_slice(&[
+            AO_RADIUS * reach,
+            1.0 / size.0.max(1) as f32,
+            1.0 / size.1.max(1) as f32,
+            0.0,
+        ]);
         for (k, l) in frame.lights.iter().take(n).enumerate() {
             let at = 32 + 16 * k;
             u[at..at + 4].copy_from_slice(&l.center);
             u[at + 4..at + 8].copy_from_slice(&l.u);
             u[at + 8..at + 12].copy_from_slice(&l.v);
             u[at + 12..at + 16].copy_from_slice(&l.emission);
+        }
+        // The casters' views: from each light's centre toward the focus,
+        // just wide enough to take it in.
+        let base = 32 + 16 * MAX_LIGHTS;
+        if let Some((focus, radius)) = frame.focus {
+            for (k, l) in frame.lights.iter().take(CASTERS).enumerate() {
+                let eye = [l.center[0], l.center[1], l.center[2]];
+                let to = sub(focus, eye);
+                let dist = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+                if dist <= radius * 1.05 {
+                    continue;
+                }
+                let f = unit(to);
+                let hint = if f[2].abs() > 0.9 {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                let r = unit(cross(f, hint));
+                let up = cross(r, f);
+                let tan = radius / (dist * dist - radius * radius).sqrt();
+                let k_uv = 0.5 / tan;
+                let half = 0.5
+                    * ((l.u[0] * l.u[0] + l.u[1] * l.u[1] + l.u[2] * l.u[2]).sqrt()
+                        + (l.v[0] * l.v[0] + l.v[1] * l.v[1] + l.v[2] * l.v[2]).sqrt());
+                let at = base + 16 * k;
+                u[at..at + 16].copy_from_slice(&[
+                    eye[0],
+                    eye[1],
+                    eye[2],
+                    dist - radius,
+                    r[0] * k_uv,
+                    r[1] * k_uv,
+                    r[2] * k_uv,
+                    dist + radius,
+                    up[0] * k_uv,
+                    up[1] * k_uv,
+                    up[2] * k_uv,
+                    half,
+                    f[0],
+                    f[1],
+                    f[2],
+                    1.0,
+                ]);
+            }
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&u));
 
@@ -822,17 +1352,23 @@ impl Raster {
         let floor_group = if frame.floor.is_some() {
             // The product flattened onto the floor from each light...
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("viewer raster shadow"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.shadow[0],
+                let target = |view| {
+                    Some(wgpu::RenderPassColorAttachment {
+                        view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
-                    })],
+                    })
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("viewer raster shadow"),
+                    color_attachments: &[
+                        target(&self.maps[0].layers[0]),
+                        target(&self.maps[1].layers[0]),
+                    ],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
@@ -842,56 +1378,71 @@ impl Raster {
                 pass.set_bind_group(0, &group, &[]);
                 pass.draw(0..count * 3, 0..n as u32);
             }
-            // ...then softened across and down, into the penumbra.
-            let blur = frame.softness * 0.5 / 4.0;
-            queue.write_buffer(
-                &self.blur_steps[0],
-                0,
-                bytemuck::cast_slice(&[blur, 0.0, 0.0, 0.0]),
-            );
-            queue.write_buffer(
-                &self.blur_steps[1],
-                0,
-                bytemuck::cast_slice(&[0.0, blur, 0.0, 0.0]),
-            );
-            for (k, (from, to)) in [(0, 1), (1, 0)].into_iter().enumerate() {
-                let g = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("viewer raster blur"),
-                    layout: &self.blur_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&self.shadow[from]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.blur_steps[k].as_entire_binding(),
-                        },
-                    ],
-                });
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("viewer raster blur"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.shadow[to],
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.blur_pipeline);
-                pass.set_bind_group(0, &g, &[]);
-                pass.draw(0..3, 0..1);
+            // ...then blurred, wider layer by wider layer, into the pyramid.
+            let texel = 1.0 / SHADOW_SIZE as f32;
+            for level in 1..SIGMAS.len() {
+                let add = (SIGMAS[level].powi(2) - SIGMAS[level - 1].powi(2)).sqrt();
+                let step = add / 3.0 * texel;
+                let [across, down] = &self.blur_steps[level - 1];
+                queue.write_buffer(across, 0, bytemuck::cast_slice(&[step, 0.0, 0.0, 0.0]));
+                queue.write_buffer(down, 0, bytemuck::cast_slice(&[0.0, step, 0.0, 0.0]));
+                let [cover, low] = &self.maps;
+                let passes = [
+                    (
+                        across,
+                        [&cover.layers[level - 1], &low.layers[level - 1]],
+                        [&cover.scratch, &low.scratch],
+                    ),
+                    (
+                        down,
+                        [&cover.scratch, &low.scratch],
+                        [&cover.layers[level], &low.layers[level]],
+                    ),
+                ];
+                for (buf, from, to) in passes {
+                    let view = |binding, v| wgpu::BindGroupEntry {
+                        binding,
+                        resource: wgpu::BindingResource::TextureView(v),
+                    };
+                    let g = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("viewer raster blur"),
+                        layout: &self.blur_layout,
+                        entries: &[
+                            view(0, from[0]),
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: buf.as_entire_binding(),
+                            },
+                            view(3, from[1]),
+                        ],
+                    });
+                    let target = |view| {
+                        Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })
+                    };
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("viewer raster blur"),
+                        color_attachments: &[target(to[0]), target(to[1])],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&self.blur_pipeline);
+                    pass.set_bind_group(0, &g, &[]);
+                    pass.draw(0..3, 0..1);
+                }
             }
             Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("viewer raster floor"),
@@ -899,17 +1450,128 @@ impl Raster {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.shadow[0]),
+                        resource: wgpu::BindingResource::TextureView(&self.maps[0].all),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.maps[1].all),
                     },
                 ],
             }))
         } else {
             None
         };
+        // Ambient occlusion at half size: normals and distances...
+        let pair = |a: &wgpu::TextureView, b: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewer raster ao"),
+                layout: &self.pair_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(a),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(b),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(&self.casters),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::Sampler(&self.compare),
+                    },
+                ],
+            })
+        };
+        // The casters' depth maps.
+        for (k, layer) in self.caster_layers.iter().enumerate() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewer raster caster"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: layer,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if frame.focus.is_some() {
+                pass.set_pipeline(&self.light_pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..count * 3, k as u32..k as u32 + 1);
+            }
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewer raster gbuf"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.gbuf,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.gdepth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.gbuf_pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..count * 3, 0..1);
+        }
+        // ...the occlusion, then blurred within each surface.
+        for (pipeline, inputs, out) in [
+            (&self.ao_pipeline, pair(&t.gbuf, &t.gbuf), &t.ao),
+            (&self.ao_blur_pipeline, pair(&t.ao, &t.gbuf), &t.ao_blur),
+        ] {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewer raster ao"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(1, &inputs, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let ao_group = pair(&t.ao_blur, &t.gbuf);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewer raster"),
@@ -941,6 +1603,7 @@ impl Raster {
                 pass.draw(0..6, 0..1);
             }
             pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(1, &ao_group, &[]);
             pass.draw(0..count * 3, 0..1);
         }
         queue.submit(Some(encoder.finish()));
