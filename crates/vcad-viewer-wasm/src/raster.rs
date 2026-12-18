@@ -463,6 +463,8 @@ fn agx(x: vec3<f32>) -> vec3<f32> {
     return clamp(pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+const WRAP: f32 = 0.5;
+const SCATTER_TINT: vec3<f32> = vec3<f32>(1.0, 0.93, 0.85);
 const LOOK_POWER: f32 = 1.35;
 const LOOK_SATURATION: f32 = 1.1;
 const AO_DIRECT: f32 = 0.6;
@@ -532,19 +534,47 @@ fn ao_at(pos: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
         var seen = 1.0;
         if k == 0u { seen = shade.y; }
         if k == 1u { seen = shade.z; }
-        if nl <= 0.0 { continue; }
+        // Light that enters a pale plastic scatters and comes out a little
+        // past where the surface turns away: wrapped diffuse, as much as the
+        // material is pale (a black one swallows it), the energy kept.
+        let wrap = WRAP * dot(diffuse, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let nd = max(nl + wrap, 0.0) / ((1.0 + wrap) * (1.0 + wrap));
+        if nd <= 0.0 { continue; }
         // Irradiance from the panel, as a point at its centre, as much of
         // it as is not shut out.
-        let e = L.emission.rgb * area * cos_l / dist2 * nl * seen;
-        // The panel's size widens the highlight (Karis' sphere-light trick).
-        let size = sqrt(area) * 0.5;
-        let a = clamp(rough * rough + size / (2.0 * dist), 0.0, 1.0);
+        let e = L.emission.rgb * area * cos_l / dist2 * seen;
+        // The scattered light comes back warmed a touch by the depth it
+        // travelled, most where it wrapped round.
+        let warm = mix(vec3<f32>(1.0), SCATTER_TINT, clamp(wrap - nl, 0.0, 1.0));
+        c += e * nd * diffuse / PI * warm * (1.0 - f0);
+        // Specular from the point of the panel nearest the reflected ray
+        // (Karis' representative point), so a satin surface shows the
+        // softbox's shape — a band down a cylinder — not a vague glow; the
+        // lobe widened by the panel's short side to keep its energy.
+        let rr = reflect(-v, n);
+        let hu = length(L.u.xyz);
+        let hv = length(L.v.xyz);
+        let du = L.u.xyz / hu;
+        let dv = L.v.xyz / hv;
+        let denom = dot(rr, ln);
+        var t = dot(rr, d);
+        if abs(denom) > 1e-4 { t = dot(d, ln) / denom; }
+        let hit = i.world + rr * max(t, 0.0) - L.center.xyz;
+        let rep = L.center.xyz + du * clamp(dot(hit, du), -hu, hu) + dv * clamp(dot(hit, dv), -hv, hv);
+        // A rough surface's lobe is already wider than the panel: the
+        // nearest point over-counts there, so go back to the centre.
+        let ds = mix(rep, L.center.xyz, smoothstep(0.05, 0.3, rough * rough)) - i.world;
+        let dist_s = sqrt(max(dot(ds, ds), 1e-6));
+        let ls = ds / dist_s;
+        let nls = dot(n, ls);
+        if nls <= 0.0 { continue; }
         let a0 = rough * rough;
+        let a = clamp(a0 + min(hu, hv) / (2.0 * dist_s), 0.0, 1.0);
         let norm = (a0 / a) * (a0 / a);
-        let h = normalize(l + v);
+        let h = normalize(ls + v);
         let fh = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
-        let spec = ggx_d(max(dot(n, h), 0.0), a) * smith(nv, nl, a) / (4.0 * nv * nl) * norm;
-        c += e * (diffuse / PI * (1.0 - fh) + fh * spec);
+        let spec = ggx_d(max(dot(n, h), 0.0), a) * smith(nv, nls, a) / (4.0 * nv * nls) * norm;
+        c += e * nls * fh * spec;
     }
     // What the tracer gets from bounces: the light the panels put on the
     // scene, returned from all around, plus the room fill.

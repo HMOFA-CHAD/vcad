@@ -155,6 +155,9 @@ async function fetchScene(url) {
 
 // The studio look's themes, numbered as the wasm takes them.
 const STUDIO_THEMES = { dark: 1, light: 2 };
+// Panel strength per theme, against the Blender match (1). Half keeps a dark colourway dark and a white one
+// shaded rather than pressed flat against white; the dark page goes lower again, a night shot.
+const STUDIO_EXPOSURE = { dark: 0.3, light: 0.5 };
 // Set dressing the studio look leaves out: the desk, anything not on the arm and not a tool.
 const isSet = (n) => n.name === 'desk';
 
@@ -385,9 +388,8 @@ class Viewer {
     this.grabbable = !!opts.grab;
     // The studio look: the product on the page colour, rig turning with the camera, shadow-only floor.
     this.studio = STUDIO_THEMES[opts.studio] ? opts.studio : null;
-    // 1 is the Blender match (studio.py); half that keeps a dark colourway
-    // dark and a white one shaded rather than pressed flat against white.
-    this.studioExposure = opts.studioExposure ?? 0.5;
+    // A number for every theme, or omitted for each theme's own (STUDIO_EXPOSURE).
+    this.studioExposure = opts.studioExposure ?? null;
     // HDR: on an extended-range display, an rgba16float canvas whose
     // highlights reach past SDR white (`hdr: false` keeps SDR, a number sets
     // the headroom; 'auto' asks the display).
@@ -621,7 +623,7 @@ class Viewer {
     const perMetre = { mm: 1000, cm: 100, m: 1 }[m.units] ?? 1000;
     // On the product's centre, as the Blender studio does, not the camera target.
     const [cx, cy, cz] = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
-    this.renderer.setStudio(STUDIO_THEMES[this.studio], cx, cy, cz, diag, perMetre, this.studioExposure);
+    this.renderer.setStudio(STUDIO_THEMES[this.studio], cx, cy, cz, diag, perMetre, this.studioExposure ?? STUDIO_EXPOSURE[this.studio]);
   }
 
   setStudio(theme) {

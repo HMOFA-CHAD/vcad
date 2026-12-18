@@ -30,7 +30,7 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | | |
 |---|---|
 | `supported(): Promise<boolean>` | True only if WebGPU is there *and* an adapter and a device come up *and* the tracer's pipeline builds on it. The first call on a machine compiles the shader; call it early. |
-| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, studio?, studioExposure?, hdr?, raster?, trace?, denoise? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `studioExposure` (default `0.5`) scales the studio's panels; `1` is the Blender match, which presses a white colourway flat and greys a black one. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). `raster` (default `true`): draw every frame with the raster tier, moving or still; `false` traces them all. `trace` (default `false`): with the raster tier, have the tracer take over at rest (below). `denoise` (default `true`): denoise traced frames. Rejects if WebGPU, the device or the scene fails. |
+| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, studio?, studioExposure?, hdr?, raster?, trace?, denoise? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `studioExposure` (default `0.3` dark, `0.5` light) scales the studio's panels; `1` is the Blender match, which presses a white colourway flat and greys a black one. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). `raster` (default `true`): draw every frame with the raster tier, moving or still; `false` traces them all. `trace` (default `false`): with the raster tier, have the tracer take over at rest (below). `denoise` (default `true`): denoise traced frames. Rejects if WebGPU, the device or the scene fails. |
 | `viewer.setColorway(id)` | One of the scene's `colorways`. |
 | `viewer.setTool(id \| null)` | One of the scene's `tools`, or `null` for the bare flange. The tool's chunk is fetched the first time it is asked for; the arm is not refetched. |
 | `viewer.loadScene(url): Promise<boolean>` | Swap the scene, keep the camera (and the colourway and tool, where the new scene has them). Never rejects: `false` plus a non-fatal `error` event if the scene could not be loaded, and the old one stays up. |
@@ -76,8 +76,10 @@ Behaviour worth knowing:
 - **Every frame is rasterized.** Each frame (a drag, a grab, a joint, the
   motion loop, the picture at rest) is drawn by a raster tier at
   the canvas's own resolution with 4× MSAA: the same baked triangles, poses
-  and colourway, lit by the studio's own panels (GGX and Lambert, their size
-  widening the highlights), a bounce term fitted to the traced frame's mean
+  and colourway, lit by the studio's own panels (GGX from the nearest point of each
+  panel, so a satin surface shows the softbox's shape; diffuse wrapped
+  round the terminator on pale materials, as light scattered inside a
+  white plastic comes out), a bounce term fitted to the traced frame's mean
   luminance, AgX, and shadows: on the floor, the product flattened from
   each panel, keeping its blocker's height, and blurred into a pyramid read
   at the penumbra width that height gives (sharp at contact, softening with
