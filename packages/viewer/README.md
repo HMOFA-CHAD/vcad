@@ -38,6 +38,7 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | `viewer.setStudio('dark' \| 'light' \| null)` | Switch the studio look, or `null` for the scene's own. |
 | `viewer.setView(azimuthDeg, elevationDeg)` | Elevation is clamped to the scene's range. |
 | `viewer.setJoint(name, degrees)` | Clamped to the joint's range in the manifest. `name` is the joint's full name (`J2_sho_pitch`) or its prefix (`J2`). |
+| `viewer.getPose()` | `{ view: [azimuth, elevation], joints: { J1: deg, … } }`: the camera's direction and each joint's angle (degrees, keyed by the short name `setJoint` takes), read live, so mid-motion too. |
 | `viewer.play(name = 'showcase'): boolean` | Start a motion loop: the arm eases between poses (offsets from the baked pose, pulled back until the tool stays in frame) and holds each for about 3 s, long enough to settle sharp. `false` under `prefers-reduced-motion`. Pauses while the tool is held, for 3 s after it is let go, while the tab is hidden and while the canvas is offscreen. |
 | `viewer.stop()` | Stop the loop where it is. `setJoint` stops it too: a pose the page sets wins. |
 | `viewer.toolScreen(): [x, y] \| null` | The grab point in CSS px within the canvas, for placing a "drag me" hint. |

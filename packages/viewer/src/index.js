@@ -748,6 +748,14 @@ class Viewer {
     return rad / DEG;
   }
 
+  /** Where the arm is now, motion loop included: the camera's direction and every joint in degrees, by short name. */
+  getPose() {
+    if (this.dead || !this.scene) return undefined;
+    const joints = {};
+    for (const j of this.scene.manifest.joints) joints[j.name.split('_')[0]] = (this.kin.q[j.link] ?? 0) / DEG;
+    return { view: this.view ? [this.view.azimuth, this.view.elevation] : null, joints };
+  }
+
   // ---- motion
 
   play(name = 'showcase') {
@@ -1351,6 +1359,7 @@ export async function createViewer(canvas, opts = {}) {
     loadScene: (url) => v.loadScene(url),
     setView: (az, el) => v.setView(az, el),
     setJoint: (name, degrees) => v.setJoint(name, degrees),
+    getPose: () => v.getPose(),
     play: (name) => v.play(name),
     setStudio: (theme) => v.setStudio(theme),
     toolScreen: () => v.toolScreen(),
