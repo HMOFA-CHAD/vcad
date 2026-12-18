@@ -1,6 +1,6 @@
 """Bake the Lymb arms into scenes @vcad/viewer loads (see ../README.md, "Baking").
 
-    uv run -q --with numpy --with scipy --with trimesh --with manifold3d \\
+    uv run -q --with numpy --with scipy --with trimesh --with manifold3d --with fast-simplification --with rtree \\
         python packages/viewer/bake/bake_lymb.py OUT [--only pro mini] [--work DIR]
 
 OUT gets pro/ and mini/, each a scene.json with its slabs beside it and one pair of chunks per tool:
@@ -62,7 +62,18 @@ WHITE_PLASTIC = [0.80, 0.79, 0.77, 0.0, 0.3]
 OVERRIDES = {'skin': [(MATTE_BLACK, {'black'}), (WHITE_PLASTIC, {'white'})],
              'joint': [(MATTE_BLACK, {'black'}), (WHITE_PLASTIC, {'white'})],
              'drum': [(WHITE_PLASTIC, {'white'})], 'puck': [(WHITE_PLASTIC, {'white'})],   # the base, white too
-             'tool_g_shell': [(MATTE_BLACK, None)]}
+             'tool_g_shell': [(MATTE_BLACK, None)],
+             'insert': [(MATTE_BLACK, {'black'})]}
+# Parts given a material of their own, so a colourway override on the shared one leaves them be: the fork's slot
+# inserts are `joint` in the arm, but stay dark on the white colourway (they start as the arm's own `joint` value).
+RENAME = {'ls_insert_': ('joint', 'insert')}
+# Decimation: a root denser than THIN_OVER triangles is reduced as far as its sampled deviation from the original
+# stays under THIN_TOL mm (the skin generator's merged shells came out at ~0.5 mm edges: 112k triangles for the
+# turret cover alone). Off with LYMB_THIN=0.
+THIN = os.environ.get('LYMB_THIN', '1') != '0'
+THIN_OVER = 6000
+THIN_TOL = 0.05
+THIN_STEPS = (0.95, 0.92, 0.9, 0.85, 0.8, 0.7, 0.6, 0.5)
 CHUK_FACE = -6.0                           # gen_chuk's interface plane (-T_AD), where a tool's chuk plate top sits
 GRID = 128.0                               # positions snap to 1/128 mm
 CREASE_DEG = 38.0                          # corners sharper than this stay sharp
@@ -346,6 +357,27 @@ def export_glb(loon_path):
     return out
 
 
+def thin(V, F, label=''):
+    """Quadric decimation, as far as THIN_STEPS goes with the max distance from 20k points sampled on the original
+    surface to the result under THIN_TOL mm. Small or already-lean meshes come back unchanged."""
+    if not THIN or len(F) <= THIN_OVER:
+        return V, F
+    import numpy as np
+    import trimesh
+    import fast_simplification as fs
+    m = trimesh.Trimesh(V, F, process=True)            # welded: quadric collapse needs shared vertices
+    pts = m.sample(20000)
+    for r in THIN_STEPS:
+        if len(m.faces) * (1 - r) < 1000:
+            continue
+        V2, F2 = fs.simplify(m.vertices.astype(np.float32), m.faces.astype(np.int32), target_reduction=r)
+        _, dist, _ = trimesh.proximity.closest_point(trimesh.Trimesh(V2, F2, process=False), pts)
+        if dist.max() <= THIN_TOL:
+            log('    thin %-16s %7d -> %6d triangles, max dev %.3f mm' % (label, len(F), len(F2), dist.max()))
+            return np.asarray(V2, np.float64), np.asarray(F2)
+    return V, F
+
+
 def soup(V, F, crease_deg=CREASE_DEG):
     """Triangle soup with a shading normal per corner: (n, 18) float32, nine position floats then nine normal.
     Vertices are welded by position first; a corner's normal is the angle-weighted mean of the faces round its
@@ -451,7 +483,8 @@ def bake(name, out_root, work_root):
             raise SystemExit('%s: meshes %s for roots %s' % (part['loon'], sorted(meshes), sorted(r for r, _ in roots)))
         groups = {}
         for root, mat in roots:
-            groups.setdefault(mat, []).append(soup(*meshes[root]))
+            mat = next((new for pre, (old, new) in RENAME.items() if root.startswith(pre) and mat == old), mat)
+            groups.setdefault(mat, []).append(soup(*thin(*meshes[root], label=root)))
         inst = dict(name=part['name'], link=part['link'], meshes=[(np.concatenate(v), mat_index(m)) for m, v in groups.items()])
         if 'tool' in part:
             inst['tool'] = part['tool']
@@ -565,6 +598,9 @@ def bake(name, out_root, work_root):
         t = dict(tables[cw])
         t.update(tool_mats)
         t[DESK_MATERIAL[0]] = DESK_MATERIAL[1]
+        for old, new in RENAME.values():
+            if old in t:
+                t[new] = t[old]
         for m, rules in OVERRIDES.items():
             for value, ways in rules:
                 if m in t and (ways is None or cw in ways):

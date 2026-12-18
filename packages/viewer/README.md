@@ -221,7 +221,7 @@ cuts the tools' BLASes off the end into their own files; and writes
 `scene.json`.
 
 ```bash
-uv run -q --with numpy --with scipy --with trimesh --with manifold3d \
+uv run -q --with numpy --with scipy --with trimesh --with manifold3d --with fast-simplification --with rtree \
     python packages/viewer/bake/bake_lymb.py OUT [--only pro mini] [--work DIR]
 ```
 
