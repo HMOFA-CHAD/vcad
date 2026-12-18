@@ -396,9 +396,12 @@ class Viewer {
       : highRange ? 2 : 0;
     // Still frames are denoised edge-aware before they are shown (`denoise: false` shows the bare average).
     this.denoise = opts.denoise !== false;
-    // Moving frames are rasterized at the canvas's own resolution and the
-    // tracer takes over at rest (`raster: false` traces them too).
+    // Frames are rasterized at the canvas's own resolution, moving or not:
+    // a still picture is the last moving frame, so nothing changes when
+    // things stop. `trace: true` has the tracer take over at rest;
+    // `raster: false` traces motion too.
     this.raster = opts.raster !== false;
+    this.trace = !this.raster || opts.trace === true;
     this.kin = null; // Kinematics for the current scene
     this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
     this.hand = null; // { id, plane point, offset } while the tool is held
@@ -1073,6 +1076,19 @@ class Viewer {
     }
     const still = !this.pointer && !this.hand && performance.now() - this.lastChange >= SETTLE_DELAY_MS;
     // (A settle needs a measured draft pass to size itself: the first few after start-up are waited for.)
+    if (this.phase === 'draft' && still && this.frame > 0 && this.raster && !this.trace) {
+      // The raster frame is the picture: settled as soon as it is drawn.
+      this.phase = 'idle';
+      this.stats.settleMs = 0;
+      this.stats.settleSize = [this.canvas.width, this.canvas.height];
+      this.stats.samples = 0;
+      if (this.player?.settling) {
+        this.player.settling = false;
+        this.player.holdUntil = Math.min(this.player.holdUntil, performance.now() + HOLD_AFTER_SETTLE_MS);
+      }
+      this.emit('settled', { ...this.stats });
+      return false;
+    }
     if (this.phase === 'draft' && still && this.frame > 0 && this.raster) {
       this.phase = 'light';
       this.frame = 0;

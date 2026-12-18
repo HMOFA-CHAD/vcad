@@ -30,7 +30,7 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | | |
 |---|---|
 | `supported(): Promise<boolean>` | True only if WebGPU is there *and* an adapter and a device come up *and* the tracer's pipeline builds on it. The first call on a machine compiles the shader; call it early. |
-| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, studio?, hdr?, raster?, denoise? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). `raster` (default `true`): draw motion with the raster tier and trace only at rest; `false` traces motion too. `denoise` (default `true`): denoise traced frames. Rejects if WebGPU, the device or the scene fails. |
+| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, studio?, hdr?, raster?, trace?, denoise? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). `raster` (default `true`): draw every frame with the raster tier, moving or still; `false` traces them all. `trace` (default `false`): with the raster tier, have the tracer take over at rest (below). `denoise` (default `true`): denoise traced frames. Rejects if WebGPU, the device or the scene fails. |
 | `viewer.setColorway(id)` | One of the scene's `colorways`. |
 | `viewer.setTool(id \| null)` | One of the scene's `tools`, or `null` for the bare flange. The tool's chunk is fetched the first time it is asked for; the arm is not refetched. |
 | `viewer.loadScene(url): Promise<boolean>` | Swap the scene, keep the camera (and the colourway and tool, where the new scene has them). Never rejects: `false` plus a non-fatal `error` event if the scene could not be loaded, and the old one stays up. |
@@ -46,11 +46,12 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 
 Behaviour worth knowing:
 
-- **Draw, then trace, then stop.** While the pointer is down or something
-  changed, each change is drawn once by the raster tier (below); 100 ms
-  after the last change the tracer takes over, emits `settled` once its
-  frames have fully replaced the raster one, and stops at 96 samples, scheduling nothing more
-  until the next change. A stream of changes (a joint on a slider) is
+- **Draw, then stop.** Each change is drawn once by the raster tier
+  (below); 100 ms after the last change `settled` fires and nothing more is
+  scheduled until the next change, so a still picture is exactly the last
+  moving frame. With `trace: true` the tracer takes over at rest instead,
+  emits `settled` once its frames have fully replaced the raster one, and
+  stops at 96 samples. A stream of changes (a joint on a slider) is
   treated like a drag. Nothing moves on its own unless `play()` is called,
   and `play()` refuses under `prefers-reduced-motion`.
 - **Grabbing** solves damped least squares over every actuated joint but the
@@ -70,8 +71,8 @@ Behaviour worth knowing:
   The desk is hidden.
   The rig is sized from the product's rest bounds, so it holds still while
   the arm moves. Defined once in `crates/vcad-viewer-wasm/src/studio.rs`.
-- **Motion is rasterized, rest is traced.** While anything changes (a drag,
-  a grab, a joint, the motion loop) each frame is drawn by a raster tier at
+- **Every frame is rasterized.** Each frame (a drag, a grab, a joint, the
+  motion loop, the picture at rest) is drawn by a raster tier at
   the canvas's own resolution with 4× MSAA: the same baked triangles, poses
   and colourway, lit by the studio's own panels (GGX and Lambert, their size
   widening the highlights), a bounce term fitted to the traced frame's mean
@@ -81,7 +82,7 @@ Behaviour worth knowing:
   M-series Mac. It has no self-shadowing, inter-reflection, bevel or grain:
   it is a stand-in that matches the traced frame's silhouette and tone, not
   a second look. `crates/vcad-viewer-wasm/src/raster.rs`.
-- **At rest the light comes first.** 100 ms after the last change the
+- **With `trace: true`, at rest the light comes first.** 100 ms after the last change the
   tracer starts at half the canvas's size (a quarter of the cost a
   sample), and each band it finishes is shown as light laid onto the sharp
   raster frame: the difference between the trace and a raster frame drawn
