@@ -6396,7 +6396,11 @@ mod tests {
     fn stitch_spans_through_only_is_full_stack() {
         use PcbLayer::*;
         let cu = [FCu, In1Cu, In2Cu, In3Cu, In4Cu, BCu];
-        for (pad, planes) in [(FCu, vec![In1Cu]), (BCu, vec![In4Cu, In2Cu]), (FCu, vec![In3Cu])] {
+        for (pad, planes) in [
+            (FCu, vec![In1Cu]),
+            (BCu, vec![In4Cu, In2Cu]),
+            (FCu, vec![In3Cu]),
+        ] {
             for first in [false, true] {
                 assert_eq!(
                     stitch_spans_in(&cu, pad, &planes, first, true),

@@ -4473,7 +4473,12 @@ mod route_pour_tests {
     /// nerv's shape on a small 4-layer board: a full inner GND plane, a full
     /// B.Cu GND pour, and two `EcadPourRect` islands side by side on In2.
     fn board() -> Pcb {
-        let layers = [PcbLayer::FCu, PcbLayer::In1Cu, PcbLayer::In2Cu, PcbLayer::BCu];
+        let layers = [
+            PcbLayer::FCu,
+            PcbLayer::In1Cu,
+            PcbLayer::In2Cu,
+            PcbLayer::BCu,
+        ];
         let nets = ["GND", "VA", "VB", "SIG"];
         Pcb {
             outline: BoardOutline {
@@ -4569,7 +4574,18 @@ mod route_pour_tests {
         std::fs::write(&input, serde_json::to_string(&doc).unwrap()).unwrap();
         for fast in [true, false] {
             route_file(
-                &input, &output, None, &[], false, false, None, fast, 0.1, vec![], vec![], None,
+                &input,
+                &output,
+                None,
+                &[],
+                false,
+                false,
+                None,
+                fast,
+                0.1,
+                vec![],
+                vec![],
+                None,
                 None,
             )
             .unwrap();
