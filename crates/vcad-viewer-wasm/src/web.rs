@@ -119,6 +119,123 @@ struct Target {
 /// the one-sample grain averages out over about `1 / alpha` frames. History
 /// that falls off screen restarts from the traced frame. Display space; four
 /// storage buffers, inside a browser's binding limits.
+/// Edge-aware à-trous over a still frame (settling or refining), before the
+/// blit: three iterations of a 5×5 B3-spline kernel at steps 1, 2, 4.
+///
+/// The tracer's own filter fades out by its 32nd sample, and the viewer
+/// shows samples 13 to 256, so without this a still picture keeps its grain.
+/// Taps stop at a change of part, floor or backdrop (kosm's primary hit
+/// ids, mapped to the part each triangle rides), at a turned normal and at a
+/// depth step. Colour is filtered premultiplied, so the shadow catcher's
+/// coverage is smoothed with it, and a tap's weight falls off with its
+/// difference in display luminance against a tolerance that shrinks as
+/// 1/√samples: strong on the first frame shown, a light touch by 256, so
+/// the surface grain and the bevel highlights survive. Backdrop pixels pass
+/// through untouched, which keeps the page exact. Nothing is written back
+/// into the average.
+const DENOISE_WGSL: &str = r#"
+struct D { step: i32, tris: u32, sigma_l: f32, pad: f32 }
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var<uniform> d: D;
+@group(0) @binding(3) var<storage, read> hits: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> ids: array<u32>;
+@group(0) @binding(5) var<storage, read> tri_instance: array<u32>;
+const TRI_BIT: u32 = 0x80000000u;
+const MISS: u32 = 0xFFFFFFFFu;
+const GROUND: u32 = 0xFFFFFFFEu;
+// The surface a pixel's primary ray hit, as a class taps may not cross:
+// the backdrop, the floor, or the part a triangle rides.
+fn surface_of(i: u32) -> u32 {
+    let id = ids[i];
+    if id == MISS || id == GROUND { return id; }
+    if (id & TRI_BIT) != 0u {
+        let t = id & ~TRI_BIT;
+        if t < d.tris { return tri_instance[t]; }
+    }
+    return id;
+}
+fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(src);
+    if gid.x >= size.x || gid.y >= size.y { return; }
+    let q = vec2<i32>(gid.xy);
+    let i = gid.y * size.x + gid.x;
+    let c = textureLoad(src, q, 0);
+    let cid = surface_of(i);
+    if cid == MISS {
+        textureStore(out, q, c);
+        return;
+    }
+    // A silhouette pixel's class is one jittered ray's: leave the part's
+    // edge as the average has it.
+    if cid != GROUND && c.a < 0.98 {
+        textureStore(out, q, c);
+        return;
+    }
+    let ch = hits[i];
+    // Nor a pixel on any other edge (a part over a part, a seam): its
+    // average holds the edge's anti-aliasing, which filtering each side on
+    // its own would square off.
+    for (var t = 0; t < 9; t++) {
+        let p = clamp(q + vec2<i32>(t % 3 - 1, t / 3 - 1), vec2<i32>(0), vec2<i32>(size) - 1);
+        let j = u32(p.y) * size.x + u32(p.x);
+        if surface_of(j) != cid || dot(hits[j].xyz, ch.xyz) < 0.9 {
+            textureStore(out, q, c);
+            return;
+        }
+    }
+    var k = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
+    // Geometry weights first, and the local mean they give: luminance is
+    // judged against that rather than against the centre, so a sparkling
+    // centre is outvoted instead of keeping itself.
+    var gw: array<f32, 25>;
+    var gsum = 0.0;
+    var glum = 0.0;
+    for (var t = 0; t < 25; t++) {
+        let dx = t % 5 - 2;
+        let dy = t / 5 - 2;
+        gw[t] = 0.0;
+        let p = q + vec2<i32>(dx, dy) * d.step;
+        if p.x < 0 || p.y < 0 || p.x >= i32(size.x) || p.y >= i32(size.y) { continue; }
+        let j = u32(p.y) * size.x + u32(p.x);
+        if surface_of(j) != cid { continue; }
+        let s = textureLoad(src, p, 0);
+        if cid != GROUND && s.a < 0.98 { continue; }
+        let nh = hits[j];
+        let wn = pow(max(dot(ch.xyz, nh.xyz), 0.0), 32.0);
+        let r = length(vec2<f32>(f32(dx), f32(dy))) * f32(d.step);
+        let wz = select(exp(-abs(ch.w - nh.w) / (0.01 * ch.w * r + 1e-4)), 1.0, t == 12);
+        gw[t] = k[dx + 2] * k[dy + 2] * wn * wz;
+        gsum += gw[t];
+        glum += gw[t] * (luma(s.rgb) + s.a);
+    }
+    let ref_l = glum / max(gsum, 1e-6);
+    var sum = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var t = 0; t < 25; t++) {
+        if gw[t] <= 0.0 { continue; }
+        let p = q + vec2<i32>(t % 5 - 2, t / 5 - 2) * d.step;
+        let s = textureLoad(src, p, 0);
+        let w = gw[t] * exp(-abs(luma(s.rgb) + s.a - ref_l) / d.sigma_l);
+        sum += vec4<f32>(s.rgb * s.a, s.a) * w;
+        wsum += w;
+    }
+    if wsum <= 1e-8 {
+        textureStore(out, q, c);
+        return;
+    }
+    let m = sum / wsum;
+    let rgb = select(c.rgb, m.rgb / max(m.a, 1e-6), m.a > 1e-4);
+    textureStore(out, q, vec4<f32>(rgb, m.a));
+}
+"#;
+
+/// The denoise's luminance tolerance at one sample, in display units; it is
+/// divided by √samples. See [`DENOISE_WGSL`].
+const DENOISE_SIGMA: f32 = 0.4;
+
 const TAA_WGSL: &str = r#"
 struct Cam { pos: vec4<f32>, fwd: vec4<f32>, right: vec4<f32>, up: vec4<f32> }
 // fwd.w = tan(fov / 2), right.w = aspect.
@@ -292,6 +409,12 @@ pub struct Renderer {
     fov: f32,
     look: Look,
     taa: wgpu::ComputePipeline,
+    /// See [`DENOISE_WGSL`]; one uniform per iteration.
+    denoise: wgpu::ComputePipeline,
+    denoise_layout: wgpu::BindGroupLayout,
+    denoise_params: [wgpu::Buffer; 3],
+    /// Whether still frames are denoised (`setDenoise`).
+    denoise_on: bool,
     taa_layout: wgpu::BindGroupLayout,
     taa_params: wgpu::Buffer,
     /// Which history frame holds the latest blend; `None` when there is no
@@ -565,6 +688,61 @@ impl Renderer {
             compilation_options: Default::default(),
             cache: None,
         });
+        let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewer denoise"),
+            entries: &[
+                tex(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                storage(3),
+                storage(4),
+                storage(5),
+            ],
+        });
+        let denoise_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewer denoise"),
+            source: wgpu::ShaderSource::Wgsl(DENOISE_WGSL.into()),
+        });
+        let denoise = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("viewer denoise"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("viewer denoise"),
+                    bind_group_layouts: &[Some(&denoise_layout)],
+                    ..Default::default()
+                }),
+            ),
+            module: &denoise_module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let denoise_params = [0, 1, 2].map(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("viewer denoise"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
         let blit_bg = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer blit bg"),
             size: 32,
@@ -580,6 +758,10 @@ impl Renderer {
 
         Ok(Renderer {
             taa,
+            denoise,
+            denoise_layout,
+            denoise_params,
+            denoise_on: true,
             taa_layout,
             taa_params,
             blit_bg,
@@ -617,6 +799,12 @@ impl Renderer {
                 env: None,
             },
         })
+    }
+
+    /// Turn the still-frame denoise (see [`DENOISE_WGSL`]) on or off.
+    #[wasm_bindgen(js_name = setDenoise)]
+    pub fn set_denoise(&mut self, on: bool) {
+        self.denoise_on = on;
     }
 
     /// Blend the frames shown while things move (see [`TAA_WGSL`]). Turning it
@@ -968,6 +1156,12 @@ impl Renderer {
             state.jitter_y = halton(i, 3);
             state.set_write_hits(true);
         }
+        // A still frame that is shown is denoised, guided by its primary hits.
+        let denoising =
+            present && !self.motion && self.denoise_on && self.tri_instance_buf.is_some();
+        if denoising {
+            state.set_write_hits(true);
+        }
         state.enable_edges = 0;
         state.stylize = 0;
         state.theme = self.look.theme;
@@ -1128,6 +1322,63 @@ impl Renderer {
             self.prev_camera = Some((self.eye, self.look_at, self.fov));
             self.taa_latest = Some(1 - k);
             shown = &target.history[1 - k];
+        }
+        if denoising {
+            let (hits, ids) = res.primary_hit_buffers();
+            let tri_buf = self
+                .tri_instance_buf
+                .as_ref()
+                .ok_or_else(|| js_err("no triangle table"))?;
+            let sigma = DENOISE_SIGMA / (frame as f32).sqrt();
+            let tris = self.tri_instance.len() as u32;
+            // Target -> history[0] -> history[1] -> history[0].
+            let io = [
+                (&target.view, &target.history[0]),
+                (&target.history[0], &target.history[1]),
+                (&target.history[1], &target.history[0]),
+            ];
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            for (it, (src, dst)) in io.iter().enumerate() {
+                let u: [u32; 4] = [1 << it, tris, sigma.to_bits(), 0];
+                ctx.queue
+                    .write_buffer(&self.denoise_params[it], 0, bytemuck::cast_slice(&u));
+                let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("viewer denoise"),
+                    layout: &self.denoise_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(src),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(dst),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: self.denoise_params[it].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: hits.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: ids.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: tri_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.denoise);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            ctx.queue.submit(Some(encoder.finish()));
+            shown = &target.history[0];
         }
         if present {
             self.write_blit_uniform(ctx, self.motion && self.taa_latest.is_some());

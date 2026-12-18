@@ -368,6 +368,8 @@ class Viewer {
     this.hdrHeadroom = hdrWanted === false ? 0
       : typeof hdrWanted === 'number' ? hdrWanted
       : highRange ? 2 : 0;
+    // Still frames are denoised edge-aware before they are shown (`denoise: false` shows the bare average).
+    this.denoise = opts.denoise !== false;
     this.kin = null; // Kinematics for the current scene
     this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
     this.hand = null; // { id, plane point, offset } while the tool is held
@@ -474,6 +476,7 @@ class Viewer {
       const format = this.hdrHeadroom > 1 ? 'rgba16float' : navigator.gpu.getPreferredCanvasFormat();
       this.renderer = new glue.Renderer(this.canvas, format);
       this.renderer.setHdr(Math.max(this.hdrHeadroom, 1));
+      this.renderer.setDenoise(this.denoise);
       this._sizeCanvas();
     }
     // The slabs at their allocated size: what was baked, then room for tools.

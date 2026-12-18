@@ -91,6 +91,14 @@ Behaviour worth knowing:
   an M-series Mac against the settle's 480×400), hidden until it has 64
   samples, then shown as it goes on to 256 (about 30 s there). Any change
   drops straight back to drafting; `stats.refineSize` reports the size.
+- **Still frames are denoised.** Every settling or refining frame shown
+  goes through an edge-aware à-trous filter first (three 5×5 iterations),
+  guided by the tracer's primary hits: taps never cross a change of part,
+  floor or backdrop, a turned normal or a depth step, and a pixel on such
+  an edge keeps its own average so edges stay anti-aliased. Its luminance
+  tolerance shrinks as 1/√samples. Backdrop pixels pass through, so the
+  page colour is exact. `denoise: false` (demo: `?nodenoise`) shows the
+  bare average.
 - **Settling drops sparkle.** A settling average drops sparkle as it lands: a sample brighter than 16 times its
   pixel's running mean is scaled down to that (kosm's outlier cap; on the
   stills this removes 70-90 % of the specks for mean ΔE under 0.1).
