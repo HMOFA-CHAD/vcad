@@ -169,6 +169,10 @@ const isSet = (n) => n.name === 'desk';
 
 const IDENT = { r: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] };
 
+const IK_MAX_STEP = 3 * (Math.PI / 180); // the most a joint turns per drag event
+const IK_YAW_WEIGHT = 60; // mm/rad: the bearing pull (see ik)
+const IK_REACH_OK = 120; // mm/rad: below this the arm is near a singular pose and the IK damps harder
+
 function aboutAxis(axis, origin, angle) {
   const len = Math.hypot(axis[0], axis[1], axis[2]);
   if (!len || !angle) return IDENT;
@@ -280,18 +284,37 @@ class Kinematics {
 
   // Damped least squares toward `target` (mm), the tool's axis drawn toward `axis` and every joint
   // drawn softly toward the home pose, so a drag gives a natural arm rather than any arm that reaches.
-  // A few iterations from the current angles; returns the new angles (clamped), not applied.
-  ik(target, { iterations = 8, lambda = 30, axisWeight = 120, postureWeight = 25, axis = [0, 0, -1] } = {}) {
-    const q = this.q.slice();
+  // Continuous by construction, singular poses included (the tool passing over the base, the arm at full
+  // stretch, the wrist lined up): seeded from the angles now and drawn toward them, damping that rises as
+  // the arm loses a direction of motion, and no joint moving more than `maxStep` per call. Where the
+  // target needs a flip the tool lags behind the hand instead of the arm jumping. Returns the new angles
+  // (clamped), not applied.
+  ik(target, { iterations = 8, lambda = 30, axisWeight = 120, postureWeight = 10, stayWeight = 40, maxStep = IK_MAX_STEP, axis = [0, 0, -1] } = {}) {
+    const q0 = this.q.slice();
+    const q = q0.slice();
     const J = this.ikJoints;
     const n = J.length;
-    const m = 6 + n;
+    // Over the base the tool's position no longer says which way to turn the base joint (its gradient
+    // vanishes on the axis): a soft pull of the tool's bearing round the vertical axis toward the target's
+    // swings the arm round, a few degrees a step, instead of leaving it stuck on the near side.
+    const [ox, oy] = this.links[J[0]]?.origin ?? [0, 0, 0];
+    const bearing = (p) => Math.atan2(p[1] - oy, p[0] - ox);
+    const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+    const far = Math.hypot(target[0] - ox, target[1] - oy);
+    const yawW = IK_YAW_WEIGHT * Math.min(1, far / 80);
     const err = (qq) => {
       const t = this.tool(qq);
       const e = sub(target, t.p);
       const ea = scale(sub(axis, t.a), axisWeight);
-      return [...e, ...ea, ...J.map((k) => postureWeight * (this.home[k] - qq[k]))];
+      return [
+        ...e,
+        ...ea,
+        yawW * wrap(bearing(target) - bearing(t.p)),
+        ...J.map((k) => postureWeight * (this.home[k] - qq[k])),
+        ...J.map((k) => stayWeight * (q0[k] - qq[k])),
+      ];
     };
+    const m = 7 + 2 * n;
     for (let it = 0; it < iterations; it++) {
       const e0 = err(q);
       if (Math.hypot(e0[0], e0[1], e0[2]) < 0.5) break;
@@ -303,6 +326,12 @@ class Kinematics {
         const e1 = err(qq);
         return e1.map((v, i) => -(v - e0[i]) / h);
       });
+      // How well the arm can still move the tool in every direction: the position rows' J J^T, its
+      // determinant's cube root (mm per radian), small near a singular pose. Damp harder there.
+      const P = [0, 1, 2].map((r) => [0, 1, 2].map((c) => cols.reduce((v, col) => v + col[r] * col[c], 0)));
+      const det = P[0][0] * (P[1][1] * P[2][2] - P[1][2] * P[2][1]) - P[0][1] * (P[1][0] * P[2][2] - P[1][2] * P[2][0]) + P[0][2] * (P[1][0] * P[2][1] - P[1][1] * P[2][0]);
+      const reach = Math.cbrt(Math.sqrt(Math.max(det, 0)));
+      const lam = lambda * (1 + 3 * Math.max(0, 1 - reach / IK_REACH_OK));
       // dq = (J^T J + l^2 I)^-1 J^T e, with J m x n.
       const A = new Array(n * n).fill(0);
       const b = new Array(n).fill(0);
@@ -310,7 +339,7 @@ class Kinematics {
         for (let c = 0; c < n; c++) {
           let v = 0;
           for (let i = 0; i < m; i++) v += cols[a][i] * cols[c][i];
-          A[a * n + c] = v + (a === c ? lambda * lambda : 0);
+          A[a * n + c] = v + (a === c ? lam * lam : 0);
         }
         for (let i = 0; i < m; i++) b[a] += cols[a][i] * e0[i];
       }
@@ -321,6 +350,8 @@ class Kinematics {
         q[k] = this.clamp(k, q[k] + d);
       });
     }
+    // No joint moves more than maxStep in one call, whatever the solve asked for.
+    for (const k of J) q[k] = this.clamp(k, q0[k] + Math.max(-maxStep, Math.min(maxStep, q[k] - q0[k])));
     return q;
   }
 }
@@ -1028,7 +1059,8 @@ class Viewer {
     if (this.fit === 'product' && this.kin) {
       const f0 = scale(back, -1);
       const r0 = norm(cross(f0, [0, 0, 1]));
-      const goal = this._fitPoints(this._productPoints(), f0, r0, cross(r0, f0), tan, aspect);
+      // Held still while the tool is in the hand: the drag plane is the camera's, so it must not move under it.
+      const goal = this.hand && this._fitCur ? this._fitCur : this._fitPoints(this._productPoints(), f0, r0, cross(r0, f0), tan, aspect);
       // Ease toward the pose's framing, backing off quicker than closing in so a move clips for a frame at most.
       const now = performance.now();
       let cur = this._fitCur;
@@ -1111,8 +1143,8 @@ class Viewer {
       const k = dot(sub(this.hand.point, this.cam.eye), this.cam.f) / dot(ray, this.cam.f);
       const target = add(add(this.cam.eye, scale(ray, k)), this.hand.offset);
       target[2] = Math.max(target[2], 25); // not through the desk
-      this._setAngles(this.kin.ik(target, { axis: this.hand.axis }));
-      this._invalidate();
+      this.hand.target = target;
+      if (!this._followRaf) this._followRaf = requestAnimationFrame(() => this._follow());
       return;
     }
     if (!this.pointer && this.grabbable && e.pointerType === 'mouse') {
@@ -1129,6 +1161,19 @@ class Viewer {
     this.view.elevation += dy * ORBIT_DEG_PER_PX;
     this._clampView();
     this._invalidate();
+  }
+
+  // One IK step a frame toward the hand, for as long as the tool still trails it: the IK turns no joint
+  // more than a few degrees a step, so the arm stays continuous and catches up after a quick move.
+  _follow() {
+    this._followRaf = 0;
+    const h = this.hand;
+    if (!h?.target || this.dead) return;
+    const before = this.kin.q.slice();
+    this._setAngles(this.kin.ik(h.target, { axis: h.axis }));
+    this._invalidate();
+    const moved = Math.max(...this.kin.q.map((v, i) => Math.abs(v - before[i])));
+    if (moved > 1e-4) this._followRaf = requestAnimationFrame(() => this._follow());
   }
 
   _pointerUp(e) {

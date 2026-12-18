@@ -87,6 +87,8 @@ struct V {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) @interpolate(flat) material: u32,
+    // The point in its part's own frame (mm), for surface grain that stays on the part as it moves.
+    @location(3) local: vec3<f32>,
 }
 
 fn oct(bits: u32) -> vec3<f32> {
@@ -111,7 +113,7 @@ fn clip_of(w: vec3<f32>) -> vec4<f32> {
     );
 }
 
-struct Corner { ok: bool, world: vec3<f32>, normal: vec3<f32>, material: u32 }
+struct Corner { ok: bool, world: vec3<f32>, normal: vec3<f32>, material: u32, local: vec3<f32> }
 
 // Triangle corner `vi` in the world, or not ok for a hidden instance or an
 // unused slot of the slab's spare room (two corners equal).
@@ -133,6 +135,7 @@ fn corner(vi: u32) -> Corner {
     c.world = vec3<f32>(dot(pose.r0, h), dot(pose.r1, h), dot(pose.r2, h));
     c.normal = vec3<f32>(dot(pose.r0.xyz, n), dot(pose.r1.xyz, n), dot(pose.r2.xyz, n));
     c.material = u32(u.misc.x) + t.material;
+    c.local = lp;
     c.ok = true;
     return c;
 }
@@ -146,6 +149,7 @@ fn corner(vi: u32) -> Corner {
     o.world = c.world;
     o.normal = c.normal;
     o.material = c.material;
+    o.local = c.local;
     return o;
 }
 
@@ -464,12 +468,57 @@ fn agx(x: vec3<f32>) -> vec3<f32> {
 }
 
 const WRAP: f32 = 0.5;
+// Moulded grain (materials whose grain > 0): cell size and depth in mm, and
+// how far the height swings the roughness (a share of it, either way).
+const GRAIN_CELL: f32 = 0.9;
+const GRAIN_DEPTH: f32 = 0.08;
+const GRAIN_ROUGH: f32 = 0.25;
 const SCATTER_TINT: vec3<f32> = vec3<f32>(1.0, 0.93, 0.85);
 const LOOK_POWER: f32 = 1.35;
 const LOOK_SATURATION: f32 = 1.1;
 const AO_DIRECT: f32 = 0.6;
 const DIRECT_GAIN: f32 = 1.0;
 const AO_STRENGTH: f32 = 1.6;
+
+// Value noise in [0, 1], smooth, from a cheap hash of the lattice.
+fn hash3(p: vec3<f32>) -> f32 {
+    var q = fract(p * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+fn vnoise(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    let x00 = mix(hash3(i), hash3(i + vec3<f32>(1.0, 0.0, 0.0)), w.x);
+    let x10 = mix(hash3(i + vec3<f32>(0.0, 1.0, 0.0)), hash3(i + vec3<f32>(1.0, 1.0, 0.0)), w.x);
+    let x01 = mix(hash3(i + vec3<f32>(0.0, 0.0, 1.0)), hash3(i + vec3<f32>(1.0, 0.0, 1.0)), w.x);
+    let x11 = mix(hash3(i + vec3<f32>(0.0, 1.0, 1.0)), hash3(i + vec3<f32>(1.0, 1.0, 1.0)), w.x);
+    return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+}
+
+// A moulded-in grain (a fine spark-eroded texture): a height field over the
+// part's own frame, two octaves, each faded out as its cells shrink toward a
+// pixel so it never shimmers, and turned into a normal by the screen-space
+// derivatives (Mikkelsen's bump mapping without a parameterisation). `amount`
+// is the material's grain, 0 for none. Returns the bent normal and the
+// height's (-1..1) share of the roughness to add.
+fn grain_normal(n: vec3<f32>, world: vec3<f32>, local: vec3<f32>, amount: f32) -> vec4<f32> {
+    let fp = length(fwidth(local));
+    let fine = (vnoise(local / GRAIN_CELL) - 0.5) * (1.0 - smoothstep(0.35 * GRAIN_CELL, GRAIN_CELL, fp));
+    let coarse = (vnoise(local / (2.7 * GRAIN_CELL) + 17.0) - 0.5)
+        * (1.0 - smoothstep(0.35 * 2.7 * GRAIN_CELL, 2.7 * GRAIN_CELL, fp));
+    let h = amount * GRAIN_DEPTH * (fine + 0.6 * coarse);
+    let dx = dpdx(world);
+    let dy = dpdy(world);
+    let r1 = cross(dy, n);
+    let r2 = cross(n, dx);
+    let det = dot(dx, r1);
+    let g = sign(det) * (dpdx(h) * r1 + dpdy(h) * r2);
+    let bent = normalize(abs(det) * n - g);
+    let ok = abs(det) > 1e-12 && amount > 0.0;
+    return vec4<f32>(select(n, bent, ok), select(0.0, 2.0 * (fine + 0.6 * coarse), ok));
+}
 
 fn ggx_d(nh: f32, a: f32) -> f32 {
     let a2 = a * a;
@@ -510,10 +559,13 @@ fn ao_at(pos: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
     let m = mats[i.material];
     let albedo = m.color.rgb;
     let metallic = m.params.x;
-    let rough = clamp(m.params.y, 0.04, 1.0);
     let v = normalize(u.eye.xyz - i.world);
-    var n = normalize(i.normal);
-    if dot(n, v) < 0.0 { n = -n; }
+    var n0 = normalize(i.normal);
+    if dot(n0, v) < 0.0 { n0 = -n0; }
+    let gr = grain_normal(n0, i.world, i.local, m.color.w);
+    var n = gr.xyz;
+    if dot(n, v) < 0.0 { n = n0; }
+    let rough = clamp(m.params.y * (1.0 + GRAIN_ROUGH * m.color.w * gr.w), 0.04, 1.0);
     let nv = max(dot(n, v), 1e-3);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let diffuse = albedo * (1.0 - metallic);
@@ -1127,13 +1179,14 @@ impl Raster {
     }
 
     /// Take a scene's triangle slab (at its full allocated size) and
-    /// material table.
+    /// material table, with each material's moulded grain (0 for none).
     pub fn set_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         triangles: &[u8],
         materials: &[GpuMaterial],
+        grain: &[f32],
     ) {
         let tris = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer raster triangles"),
@@ -1146,12 +1199,13 @@ impl Raster {
         self.tris = Some(tris);
         let flat: Vec<[f32; 8]> = materials
             .iter()
-            .map(|m| {
+            .enumerate()
+            .map(|(i, m)| {
                 [
                     m.color[0],
                     m.color[1],
                     m.color[2],
-                    1.0,
+                    grain.get(i).copied().unwrap_or(0.0),
                     m.metallic,
                     m.roughness,
                     m.clearcoat,

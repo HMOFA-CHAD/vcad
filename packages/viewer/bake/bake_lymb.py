@@ -67,9 +67,12 @@ OVERRIDES = {'skin': [(MATTE_BLACK, {'black'}), (WHITE_PLASTIC, {'white'})],
 # Parts given a material of their own, so a colourway override on the shared one leaves them be: the fork's slot
 # inserts are `joint` in the arm, but stay dark on the white colourway (they start as the arm's own `joint` value).
 RENAME = {'ls_insert_': ('joint', 'insert')}
-# Comparison variants, baked as extra colourways "<colourway>~<variant>" (the plain colourway is accent A, single
-# finish): b = cap rings in the accent orange; split = satin drums, bead-blast links/base, one colour.
-VARIANTS = ('b', 'split', 'b+split')
+# Moulded grain, the viewer's raster tier (a material row's eighth float): a fine spark-eroded texture on the
+# moulded shells (Cam, 2026-12-18: "a little texture to the finish"), 1 = the shader's full grain.
+GRAIN = {'skin': 1.0, 'drum': 1.0, 'joint': 1.0, 'puck': 1.0}
+# Comparison variants, baked as extra colourways "<colourway>~<variant>" when listed: b = cap rings in the accent
+# orange (now the default), split = satin drums, bead-blast links/base, one colour.
+VARIANTS = ()           # none baked now: Cam picked accent B + single finish (2026-12-18); was ('b', 'split', 'b+split')
 SPLIT_SATIN_MATS = ('drum', 'joint')       # the puck-J* drums are `drum`; the joint faces `joint`
 SPLIT_SATIN = 0.22                         # drum roughness: satin, below the single finish's (white 0.3 -> 0.22,
                                            # black 0.8 -> 0.45: never more than 0.35 glossier)
@@ -284,8 +287,7 @@ def csg_mesh(solid):
         if op == 'translate':
             return kids[0].translate(nums)
         if op == 'rotate':
-            assert abs(nums[0]) < 1e-9 and abs(nums[1]) < 1e-9, 'only z rotations here'
-            return kids[0].rotate([0.0, 0.0, nums[2]])
+            return kids[0].rotate(nums[:3])      # degrees, X then Y then Z: loon's rotate_xyz order
         if op == 'union':
             return kids[0] + kids[1]
         if op == 'difference':
@@ -612,12 +614,17 @@ def bake(name, out_root, work_root):
             for value, ways in rules:
                 if m in t and (ways is None or cw in ways):
                     t[m] = value
-        if 'capring' in t:      # accent A: the cap rings dark, like the inserts (near-black on every colourway)
-            t['capring'] = t.get('insert', MATTE_BLACK)
+        if 'capring' in t and 'accent' in t:   # every drum cap ringed in the accent orange (Cam's pick, round 3: B)
+            t['capring'] = t['accent']
         return t
 
     def row(t):
-        return [[round(v, 4) for v in t[m]] + [0.0, 0.0, 0.0] for m in mat_names]
+        out = []
+        for m in mat_names:
+            r = [round(v, 4) for v in t[m]][:7]
+            r += [0.0] * (7 - len(r))
+            out.append(r + [GRAIN.get(m, 0.0)])
+        return out
 
     def variant(t, v):
         """Comparison variants (Cam, round 3): accent B rings every drum cap in the accent orange; the split finish

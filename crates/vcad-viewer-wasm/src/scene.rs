@@ -102,8 +102,9 @@ impl<'a> From<&'a SlabScene> for SceneRef<'a> {
 pub const MATERIAL_FLOATS: usize = 8;
 
 /// Materials from the loader's flat table: `r g b metallic roughness
-/// clearcoat clearcoat_roughness sheen` each, linear colour. Everything else
-/// is the renderer's default dielectric.
+/// clearcoat clearcoat_roughness grain` each, linear colour. Everything else
+/// is the renderer's default dielectric; the grain is the raster tier's
+/// (see [`grain_from_flat`]), not the tracer's.
 pub fn materials_from_flat(flat: &[f32]) -> Result<Vec<GpuMaterial>, String> {
     if flat.is_empty() || !flat.len().is_multiple_of(MATERIAL_FLOATS) {
         return Err("material table has the wrong length".into());
@@ -118,10 +119,19 @@ pub fn materials_from_flat(flat: &[f32]) -> Result<Vec<GpuMaterial>, String> {
             roughness: m[4],
             clearcoat: m[5],
             clearcoat_roughness: m[6],
-            sheen: m[7],
             ..GpuMaterial::default()
         })
         .collect())
+}
+
+/// Each material's moulded grain from the loader's flat table (its eighth
+/// float): 0 for a smooth surface, 1 for a fine spark-eroded texture.
+pub fn grain_from_flat(flat: &[f32]) -> Vec<f32> {
+    flat.as_chunks::<MATERIAL_FLOATS>()
+        .0
+        .iter()
+        .map(|m| m[7].clamp(0.0, 2.0))
+        .collect()
 }
 
 /// Floats per light in [`lights_from_flat`].

@@ -1154,6 +1154,7 @@ impl Renderer {
                 &ctx.queue,
                 &packed.triangles,
                 &packed.materials,
+                &scene::grain_from_flat(materials),
             );
         }
         self.raster_lights = packed.lights.clone();
