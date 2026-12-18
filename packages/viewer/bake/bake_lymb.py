@@ -67,6 +67,13 @@ OVERRIDES = {'skin': [(MATTE_BLACK, {'black'}), (WHITE_PLASTIC, {'white'})],
 # Parts given a material of their own, so a colourway override on the shared one leaves them be: the fork's slot
 # inserts are `joint` in the arm, but stay dark on the white colourway (they start as the arm's own `joint` value).
 RENAME = {'ls_insert_': ('joint', 'insert')}
+# Comparison variants, baked as extra colourways "<colourway>~<variant>" (the plain colourway is accent A, single
+# finish): b = cap rings in the accent orange; split = satin drums, bead-blast links/base, one colour.
+VARIANTS = ('b', 'split', 'b+split')
+SPLIT_SATIN_MATS = ('drum', 'joint')       # the puck-J* drums are `drum`; the joint faces `joint`
+SPLIT_SATIN = 0.22                         # drum roughness: satin, below the single finish's (white 0.3 -> 0.22,
+                                           # black 0.8 -> 0.45: never more than 0.35 glossier)
+SPLIT_MATTE = 0.6                          # roughness floor for bead-blast skin (black stays at its 0.8)
 # Decimation: a root denser than THIN_OVER triangles is reduced as far as its sampled deviation from the original
 # stays under THIN_TOL mm (the skin generator's merged shells came out at ~0.5 mm edges: 112k triangles for the
 # turret cover alone). Off with LYMB_THIN=0.
@@ -605,7 +612,33 @@ def bake(name, out_root, work_root):
             for value, ways in rules:
                 if m in t and (ways is None or cw in ways):
                     t[m] = value
+        if 'capring' in t:      # accent A: the cap rings dark, like the inserts (near-black on every colourway)
+            t['capring'] = t.get('insert', MATTE_BLACK)
+        return t
+
+    def row(t):
         return [[round(v, 4) for v in t[m]] + [0.0, 0.0, 0.0] for m in mat_names]
+
+    def variant(t, v):
+        """Comparison variants (Cam, round 3): accent B rings every drum cap in the accent orange; the split finish
+        makes the drums satin and the links/base bead-blast, all one colour (the skin's)."""
+        t = dict(t)
+        if 'b' in v and 'capring' in t and 'accent' in t:
+            t['capring'] = t['accent']
+        if 'split' in v and 'skin' in t:
+            rgb, rough = t['skin'][:3], t['skin'][4]
+            t['skin'] = rgb + [0.0, max(rough, SPLIT_MATTE)] + t['skin'][5:]
+            for m in SPLIT_SATIN_MATS:
+                if m in t:
+                    t[m] = rgb + [0.0, max(SPLIT_SATIN, rough - 0.35)] + t[m][5:]
+        return t
+
+    ways = {}
+    for cw in colourways:
+        t = table(cw)
+        ways[cw] = row(t)
+        for v in VARIANTS:
+            ways[cw + '~' + v] = row(variant(t, v.split('+')))
 
     def git(path):
         r = subprocess.run(['git', '-C', path, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True)
@@ -614,7 +647,7 @@ def bake(name, out_root, work_root):
         format='vcad-viewer-scene', version=1, name='lymb-' + name, units='mm',
         source=dict(arm=git(ARM), tools=git(TOOL), gryp=git(GRYP), vcad=git(REPO), rose_arm=rose_arm, pose=POSE),
         slabs=slabs, links=links, joints=joints, instances=inst_out,
-        materials=mat_names, colorways={cw: table(cw) for cw in colourways}, defaultColorway=colourways[0],
+        materials=mat_names, colorways=ways, defaultColorway=colourways[0], variants=list(VARIANTS),
         tools=tools_out,
         mount=dict(link=link_names.index('tool'), origin=[round(v, 4) for v in tm], rotation=[list(r) for r in MOUNT_R]),
         camera=CAMERA, look=LOOK,

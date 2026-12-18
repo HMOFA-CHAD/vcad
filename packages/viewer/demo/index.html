@@ -22,6 +22,10 @@
     <button data-scene="pro">Lymb Pro</button><button data-scene="mini">Lymb Mini</button></div>
   <div class="row"><b>colourway</b>
     <button data-colorway="black">black</button><button data-colorway="white">white</button></div>
+  <div class="row"><b>accent</b>
+    <button data-accent="">A: tool ring only</button><button data-accent="b">B: cap rings too</button></div>
+  <div class="row"><b>finish</b>
+    <button data-finish="">single</button><button data-finish="split">satin drums, bead-blast links</button></div>
   <div class="row"><b>tool</b>
     <button data-tool="">none</button><button data-tool="knub">knub</button><button data-tool="gryp">gryp</button></div>
   <div class="row"><b>joint</b>
@@ -80,6 +84,27 @@
       say(`loadScene(${b.dataset.scene}) ${ok ? 'ok' : 'failed'} in ${(performance.now() - t).toFixed(0)} ms`);
     });
     on('[data-colorway]', (b) => viewer.setColorway(b.dataset.colorway));
+    // accent x finish -> the scene's comparison variant ("b", "split", "b+split"; none is A + single)
+    const pick = { accent: '', finish: '' };
+    for (const part of (params.get('variant') ?? '').split('+')) {
+      if (part === 'b') pick.accent = 'b';
+      if (part === 'split') pick.finish = 'split';
+    }
+    const mark = () => {
+      for (const k of ['accent', 'finish'])
+        document.querySelectorAll(`[data-${k}]`).forEach((b) => (b.style.fontWeight = b.dataset[k] === pick[k] ? '700' : ''));
+    };
+    const variant = () => {
+      const v = [pick.accent, pick.finish].filter(Boolean).join('+') || null;
+      viewer.setVariant(v);
+      const u = new URL(location.href);
+      if (v) u.searchParams.set('variant', v); else u.searchParams.delete('variant');
+      history.replaceState(null, '', u);
+      mark();
+    };
+    on('[data-accent]', (b) => { pick.accent = b.dataset.accent; variant(); });
+    on('[data-finish]', (b) => { pick.finish = b.dataset.finish; variant(); });
+    mark();
     on('[data-tool]', (b) => viewer.setTool(b.dataset.tool || null));
     on('[data-view]', (b) => viewer.setView(...b.dataset.view.split(',').map(Number)));
     document.getElementById('destroy').addEventListener('click', () => { viewer.destroy(); say('destroyed'); });

@@ -362,6 +362,9 @@ class Viewer {
     this.renderer = null;
     this.scene = null; // { base, manifest, tools: Map(id -> 'loading' | 'ready') }
     this.colorway = opts.colorway ?? null;
+    // A comparison variant baked beside each colourway as "<colourway>~<variant>" (the scene's `variants`).
+    // `?variant=` on the page picks one too, so a page that embeds the viewer can be compared without changing it.
+    this.variant = opts.variant ?? (typeof location !== 'undefined' ? new URLSearchParams(location.search).get('variant') : null);
     this.tool = opts.tool ?? null;
     this.wanted = this.tool; // the last tool asked for, shown or still loading
     this.view = null; // { azimuth, elevation } in degrees
@@ -564,7 +567,7 @@ class Viewer {
     this._showTool();
     this._applyStudio();
     if (!(this.colorway in manifest.colorways)) this.colorway = manifest.defaultColorway ?? ways[0];
-    this.renderer.setMaterialBase(ways.indexOf(this.colorway) * perWay);
+    this.renderer.setMaterialBase(ways.indexOf(this._way()) * perWay);
     this.kin = new Kinematics(manifest);
     // A move or a hand from the old rig means nothing on this one.
     this.hand = null;
@@ -636,14 +639,29 @@ class Viewer {
 
   // ---- the contract
 
+  /** The material table drawn: the colourway's variant when the scene bakes one, else the colourway itself. */
+  _way() {
+    const v = `${this.colorway}~${this.variant}`;
+    return this.variant && v in this.scene.manifest.colorways ? v : this.colorway;
+  }
+
+  _applyColorway() {
+    const ways = Object.keys(this.scene.manifest.colorways);
+    this.renderer.setMaterialBase(ways.indexOf(this._way()) * this.scene.manifest.materials.length);
+    this._invalidate();
+  }
+
   setColorway(id) {
     if (this.dead || !this.scene) return;
-    const ways = Object.keys(this.scene.manifest.colorways);
-    const i = ways.indexOf(id);
-    if (i < 0) return console.warn(`[vcad-viewer] this scene has no colourway "${id}"`);
+    if (!(id in this.scene.manifest.colorways)) return console.warn(`[vcad-viewer] this scene has no colourway "${id}"`);
     this.colorway = id;
-    this.renderer.setMaterialBase(i * this.scene.manifest.materials.length);
-    this._invalidate();
+    this._applyColorway();
+  }
+
+  setVariant(id) {
+    if (this.dead || !this.scene) return;
+    this.variant = id || null;
+    this._applyColorway();
   }
 
   async setTool(id) {
@@ -1328,6 +1346,7 @@ export async function createViewer(canvas, opts = {}) {
   }
   return {
     setColorway: (id) => v.setColorway(id),
+    setVariant: (id) => v.setVariant(id),
     setTool: (id) => v.setTool(id),
     loadScene: (url) => v.loadScene(url),
     setView: (az, el) => v.setView(az, el),
@@ -1341,7 +1360,7 @@ export async function createViewer(canvas, opts = {}) {
     on: (type, fn) => v.on(type, fn),
     /** Not part of the contract: what the loop measured, for demos and reports. */
     get stats() {
-      return { ...v.stats, phase: v.phase, samples: v.frame, colorway: v.colorway, tool: v.tool, view: { ...v.view } };
+      return { ...v.stats, phase: v.phase, samples: v.frame, colorway: v.colorway, variant: v.variant, tool: v.tool, view: { ...v.view } };
     },
   };
 }
