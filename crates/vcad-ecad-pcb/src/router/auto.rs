@@ -3921,10 +3921,28 @@ fn stitch_spans<'a>(
     planes: &[PcbLayer],
     through_first: bool,
 ) -> Vec<&'a [PcbLayer]> {
+    stitch_spans_in(
+        copper,
+        pad_layer,
+        planes,
+        through_first,
+        super::maze::through_only(),
+    )
+}
+
+/// [`stitch_spans`] with the through-only mode passed in rather than read
+/// from the process-wide flag (which routing tests set concurrently).
+fn stitch_spans_in<'a>(
+    copper: &'a [PcbLayer],
+    pad_layer: PcbLayer,
+    planes: &[PcbLayer],
+    through_first: bool,
+    through_only: bool,
+) -> Vec<&'a [PcbLayer]> {
     let full: &[PcbLayer] = copper;
-    // Through-only boards (the default): a plane drop is a through via,
-    // checked for clearance on every layer it crosses.
-    if super::maze::through_only() {
+    // Through-only boards: a plane drop is a through via (never a blind or
+    // micro hop), checked for clearance on every layer it crosses.
+    if through_only {
         return vec![full];
     }
     let pi = copper.iter().position(|&l| l == pad_layer);
@@ -6365,12 +6383,27 @@ mod tests {
     fn stitch_spans_prefer_nearest_plane_hop() {
         use PcbLayer::*;
         let cu = [FCu, In1Cu, In2Cu, BCu];
-        let s = stitch_spans(&cu, FCu, &[In2Cu, In1Cu], false);
+        let s = stitch_spans_in(&cu, FCu, &[In2Cu, In1Cu], false, false);
         assert_eq!(s, vec![&cu[0..=1], &cu[..]]);
-        let s = stitch_spans(&cu, BCu, &[In1Cu], true);
+        let s = stitch_spans_in(&cu, BCu, &[In1Cu], true, false);
         assert_eq!(s, vec![&cu[..], &cu[1..=3]]);
         // plane span IS the through span: one entry
-        assert_eq!(stitch_spans(&cu, FCu, &[BCu], false).len(), 1);
+        assert_eq!(stitch_spans_in(&cu, FCu, &[BCu], false, false).len(), 1);
+    }
+
+    /// Through-only: a plane drop is the full stack, never the short hop.
+    #[test]
+    fn stitch_spans_through_only_is_full_stack() {
+        use PcbLayer::*;
+        let cu = [FCu, In1Cu, In2Cu, In3Cu, In4Cu, BCu];
+        for (pad, planes) in [(FCu, vec![In1Cu]), (BCu, vec![In4Cu, In2Cu]), (FCu, vec![In3Cu])] {
+            for first in [false, true] {
+                assert_eq!(
+                    stitch_spans_in(&cu, pad, &planes, first, true),
+                    vec![&cu[..]]
+                );
+            }
+        }
     }
 
     fn route_result(zones: &[&str], unrouted: &[&str]) -> RouteAllResult {
