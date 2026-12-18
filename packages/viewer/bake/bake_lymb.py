@@ -52,6 +52,10 @@ POSE = 'ready'
 # Desk slab, mm, top at z = 0 (the pedestal's foot stands on it): render_v10.scene_desk2's.
 DESK = ((-330.0, -420.0, -30.0), (570.0, 420.0, 0.0))
 DESK_MATERIAL = ('desk', [0.032, 0.03, 0.028, 0.0, 0.5])     # a dark stage (the stills' desk is 0.80 0.79 0.76, 0.62)
+# Matte black for the black shells (Cam, 2026-12-17): the generator's 0.071 / 0.55 read as charcoal on the page.
+# Applied in every colourway (the joints and the gryp's shell are black in the white one too).
+MATTE_BLACK = [0.025, 0.025, 0.027, 0.0, 0.8]
+MATTE = {'skin': {'black'}, 'joint': None, 'tool_g_shell': None}   # None: every colourway
 CHUK_FACE = -6.0                           # gen_chuk's interface plane (-T_AD), where a tool's chuk plate top sits
 GRID = 128.0                               # positions snap to 1/128 mm
 CREASE_DEG = 38.0                          # corners sharper than this stay sharp
@@ -554,6 +558,9 @@ def bake(name, out_root, work_root):
         t = dict(tables[cw])
         t.update(tool_mats)
         t[DESK_MATERIAL[0]] = DESK_MATERIAL[1]
+        for m, ways in MATTE.items():
+            if m in t and (ways is None or cw in ways):
+                t[m] = MATTE_BLACK
         return [[round(v, 4) for v in t[m]] + [0.0, 0.0, 0.0] for m in mat_names]
 
     def git(path):
