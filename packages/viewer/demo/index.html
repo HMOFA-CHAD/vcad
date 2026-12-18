@@ -65,6 +65,7 @@
       denoise: !params.has('nodenoise'),
       raster: !params.has('noraster'),
       trace: params.has('trace'),
+      fit: params.get('fit') ?? undefined,
       studioExposure: params.has('exposure') ? Number(params.get('exposure')) : undefined,
     });
     window.viewer = viewer; // for poking at from the console

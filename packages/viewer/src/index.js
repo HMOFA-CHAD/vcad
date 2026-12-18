@@ -389,6 +389,11 @@ class Viewer {
 
     // Stage behaviour: a motion loop the arm plays on its own, and a hand that can grab the tool.
     this.grabbable = !!opts.grab;
+    // Framing: 'scene' (the scene's camera, backing off on a narrow canvas) or 'product' (the arm, its tool and the
+    // showcase loop's reach fitted to the canvas whatever its shape, `fitMargin` of it left clear on each side).
+    this.fit = opts.fit === 'product' ? 'product' : 'scene';
+    this.fitMargin = opts.fitMargin ?? 0.08;
+    this._envelope = null;
     // The studio look: the product on the page colour, rig turning with the camera, shadow-only floor.
     this.studio = STUDIO_THEMES[opts.studio] ? opts.studio : null;
     // A number for every theme, or omitted for each theme's own (STUDIO_EXPOSURE).
@@ -569,6 +574,7 @@ class Viewer {
     if (!(this.colorway in manifest.colorways)) this.colorway = manifest.defaultColorway ?? ways[0];
     this.renderer.setMaterialBase(ways.indexOf(this._way()) * perWay);
     this.kin = new Kinematics(manifest);
+    this._envelope = null;
     // A move or a hand from the old rig means nothing on this one.
     this.hand = null;
     if (this.player) this.player.from = null;
@@ -686,6 +692,8 @@ class Viewer {
       if (token !== this.toolToken) return; // a later setTool won
     }
     this.tool = id;
+    this._envelope = null;
+    if (this.fit === 'product') this._applyCamera();
     this._showTool();
     this._applyStudio();
     this._reach();
@@ -930,20 +938,92 @@ class Viewer {
     this.view.azimuth = ((((this.view.azimuth + 180) % 360) + 360) % 360) - 180;
   }
 
+  // World points the 'product' fit keeps in frame: the corners of every arm instance and the shown tool's, at the
+  // baked pose. Not the motion loop's reach: its J1 sweep would make a tall canvas width-bound and the arm small;
+  // the loop pulls its moves back instead until the tool stays in this frame (_poseAngles). Cached until the
+  // scene, tool or fit changes.
+  _productPoints() {
+    if (this._envelope) return this._envelope;
+    const m = this.scene.manifest;
+    const qs = [m.joints.reduce((q, j) => ((q[j.link] = this.kin.home[j.link]), q), this.kin.q.slice())];
+    const shown = m.instances.filter((n) => !isSet(n) && (n.tool === undefined || n.tool === (this.tool ?? null)));
+    const pts = [];
+    for (const q of qs) {
+      const T = this.kin.fk(q);
+      for (const n of shown) {
+        const M = n.link == null ? IDENT : T[n.link];
+        for (let c = 0; c < 8; c++) pts.push(apply(M, [n.bounds[c & 1][0], n.bounds[(c >> 1) & 1][1], n.bounds[(c >> 2) & 1][2]]));
+      }
+    }
+    return (this._envelope = pts);
+  }
+
+  // Target and distance that fit `pts` in the frustum looking along `f` (unit) with right `r` and up `u`.
+  _fitPoints(pts, f, r, u, tan, aspect) {
+    const k = 1 - 2 * this.fitMargin;
+    const tx = tan * aspect * k;
+    const ty = tan * k;
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (const p of pts) for (let i = 0; i < 3; i++) (lo[i] = Math.min(lo[i], p[i])), (hi[i] = Math.max(hi[i], p[i]));
+    let target = scale(add(lo, hi), 0.5);
+    let d = 0;
+    // Two rounds: fit about the bbox centre, then re-centre on what the frame actually holds and fit again.
+    for (let round = 0; round < 2; round++) {
+      d = 0;
+      for (const p of pts) {
+        const v = sub(p, target);
+        const z = dot(v, f);
+        d = Math.max(d, Math.abs(dot(v, r)) / tx - z, Math.abs(dot(v, u)) / ty - z);
+      }
+      if (round) break;
+      const eye = sub(target, scale(f, d));
+      let [x0, x1, y0, y1] = [Infinity, -Infinity, Infinity, -Infinity];
+      for (const p of pts) {
+        const v = sub(p, eye);
+        const z = dot(v, f);
+        const x = dot(v, r) / z;
+        const y = dot(v, u) / z;
+        (x0 = Math.min(x0, x)), (x1 = Math.max(x1, x)), (y0 = Math.min(y0, y)), (y1 = Math.max(y1, y));
+      }
+      // Slide the camera sideways so the projected extents sit in the middle of the frame.
+      target = add(target, add(scale(r, ((x0 + x1) / 2) * d), scale(u, ((y0 + y1) / 2) * d)));
+    }
+    return { target, d };
+  }
+
+  setFit(mode) {
+    if (this.dead) return;
+    this.fit = mode === 'product' ? 'product' : 'scene';
+    this._envelope = null;
+    if (this.scene) {
+      this._applyCamera();
+      this._invalidate();
+    }
+  }
+
   _applyCamera() {
     const cam = this.scene.manifest.camera;
     const az = this.view.azimuth * DEG;
     const el = this.view.elevation * DEG;
+    const aspect = this.canvas.width / this.canvas.height;
+    const tan = Math.tan((cam.fov * DEG) / 2);
+    const back = [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)];
+    let target = cam.target;
     // The scene's distance frames it at the scene's own aspect; a narrower
     // canvas backs off so the same width still fits.
-    const aspect = this.canvas.width / this.canvas.height;
-    const d = cam.distance * Math.max(1, (cam.aspect ?? aspect) / aspect);
-    const [tx, ty, tz] = cam.target;
-    const eye = [tx + d * Math.cos(el) * Math.cos(az), ty + d * Math.cos(el) * Math.sin(az), tz + d * Math.sin(el)];
+    let d = cam.distance * Math.max(1, (cam.aspect ?? aspect) / aspect);
+    if (this.fit === 'product' && this.kin) {
+      const f0 = scale(back, -1);
+      const r0 = norm(cross(f0, [0, 0, 1]));
+      ({ target, d } = this._fitPoints(this._productPoints(), f0, r0, cross(r0, f0), tan, aspect));
+    }
+    const [tx, ty, tz] = target;
+    const eye = [tx + d * back[0], ty + d * back[1], tz + d * back[2]];
     this.renderer.setCamera(eye[0], eye[1], eye[2], tx, ty, tz, cam.fov * DEG);
-    const f = norm(sub(cam.target, eye));
+    const f = norm(sub(target, eye));
     const r = norm(cross(f, [0, 0, 1]));
-    this.cam = { eye, f, r, u: cross(r, f), tan: Math.tan((cam.fov * DEG) / 2), aspect };
+    this.cam = { eye, f, r, u: cross(r, f), tan, aspect };
   }
 
   // World point -> CSS pixels in the canvas box.
@@ -1359,6 +1439,7 @@ export async function createViewer(canvas, opts = {}) {
     loadScene: (url) => v.loadScene(url),
     setView: (az, el) => v.setView(az, el),
     setJoint: (name, degrees) => v.setJoint(name, degrees),
+    setFit: (mode) => v.setFit(mode),
     getPose: () => v.getPose(),
     play: (name) => v.play(name),
     setStudio: (theme) => v.setStudio(theme),
