@@ -385,7 +385,9 @@ class Viewer {
     this.grabbable = !!opts.grab;
     // The studio look: the product on the page colour, rig turning with the camera, shadow-only floor.
     this.studio = STUDIO_THEMES[opts.studio] ? opts.studio : null;
-    this.studioExposure = opts.studioExposure ?? 1;
+    // 1 is the Blender match (studio.py); half that keeps a dark colourway
+    // dark and a white one shaded rather than pressed flat against white.
+    this.studioExposure = opts.studioExposure ?? 0.5;
     // HDR: on an extended-range display, an rgba16float canvas whose
     // highlights reach past SDR white (`hdr: false` keeps SDR, a number sets
     // the headroom; 'auto' asks the display).

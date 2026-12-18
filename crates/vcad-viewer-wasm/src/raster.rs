@@ -453,10 +453,18 @@ fn agx(x: vec3<f32>) -> vec3<f32> {
     let v2 = v * v;
     let v4 = v2 * v2;
     v = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+    // The look (Blender's, in the same place): a power for contrast, so a
+    // dark colourway reads dark rather than AgX's lifted grey, and a
+    // saturation to give back what the power takes.
+    v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(LOOK_POWER));
+    let luma = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
+    v = luma + LOOK_SATURATION * (v - luma);
     v = outset * v;
     return clamp(pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+const LOOK_POWER: f32 = 1.35;
+const LOOK_SATURATION: f32 = 1.1;
 const AO_DIRECT: f32 = 0.6;
 const DIRECT_GAIN: f32 = 1.0;
 const AO_STRENGTH: f32 = 1.6;
