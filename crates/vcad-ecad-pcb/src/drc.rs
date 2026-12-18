@@ -333,7 +333,14 @@ fn courtyard_bounds(fp: &Footprint) -> (Vec2, Vec2) {
 
 /// Flag components whose courtyards overlap on the same board side — a
 /// placement collision. Courtyards are an assembly keep-clear envelope, so any
-/// overlap is an error. Components on opposite sides never collide.
+/// overlap is an error.
+///
+/// Components on opposite sides can still collide: a through-hole pad (and a
+/// THT body's leads) goes through the whole board, so a rear part's courtyard
+/// over a front part's THT pad is a real collision, and vice versa. For an
+/// opposite-side pair each courtyard is tested against the other footprint's
+/// through-hole pads (copper extent incl. annular ring, plus the default
+/// clearance).
 fn check_courtyard_overlap(
     pcb: &Pcb,
     region: Option<&DrcRegion>,
@@ -363,6 +370,25 @@ fn check_courtyard_overlap(
             let fa = &pcb.footprints[*ia];
             let fb = &pcb.footprints[*ib];
             if fa.front != fb.front {
+                // Courtyard owner first, through-hole pad owner second.
+                let hit = tht_pad_in_courtyard((*amin, *amax), fb, pcb)
+                    .map(|h| (fa, fb, h))
+                    .or_else(|| tht_pad_in_courtyard((*bmin, *bmax), fa, pcb).map(|h| (fb, fa, h)));
+                if let Some((court, tht, (pos, pen))) = hit {
+                    violations.push(DrcViolation {
+                        rule: DrcRuleType::CourtyardOverlap,
+                        severity: DrcSeverity::Error,
+                        position: pos,
+                        message: format!(
+                            "courtyard of {} overlaps a through-hole pad of {} on the opposite side",
+                            court.reference, tht.reference
+                        ),
+                        actual: pen,
+                        required: 0.0,
+                        provenance: DrcProvenance::InterComponent,
+                        generated: fp_is_generated(fa) || fp_is_generated(fb),
+                    });
+                }
                 continue;
             }
             // AABB overlap = positive penetration on both axes.
@@ -388,6 +414,28 @@ fn check_courtyard_overlap(
             }
         }
     }
+}
+
+/// First through-hole pad of `fp` whose keep-out (copper extent incl. annular
+/// ring, at least the drill, plus the board's default clearance) overlaps the
+/// courtyard box. Returns the overlap centre and penetration depth.
+///
+/// SMD pads never qualify: they sit on one side only. NPTH holes do — a
+/// mounting hole goes through the board just the same.
+fn tht_pad_in_courtyard(court: (Vec2, Vec2), fp: &Footprint, pcb: &Pcb) -> Option<(Vec2, f64)> {
+    let (cmin, cmax) = court;
+    let margin = pcb.rules.default_rules.clearance.max(0.0);
+    fp.pads
+        .iter()
+        .filter(|p| matches!(p.pad_type, PadType::THT | PadType::NPTH))
+        .find_map(|pad| {
+            let c = crate::geometry::pad_world_position(fp, pad);
+            let drill_r = pad.drill.as_ref().map_or(0.0, |d| d.diameter / 2.0);
+            let r = crate::geometry::pad_radius(&pad.shape).max(drill_r) + margin;
+            let pen_x = cmax.x.min(c.x + r) - cmin.x.max(c.x - r);
+            let pen_y = cmax.y.min(c.y + r) - cmin.y.max(c.y - r);
+            (pen_x > 1e-6 && pen_y > 1e-6).then(|| (c, pen_x.min(pen_y)))
+        })
 }
 
 // ============================================================================
@@ -4788,6 +4836,112 @@ mod tests {
                 .any(|x| x.rule == DrcRuleType::CourtyardOverlap),
             "opposite-side components must not collide"
         );
+    }
+
+    fn tht_pad(num: &str, pos: (f64, f64), net: &str) -> Pad {
+        let mut p = smd_pad(num, pos, net);
+        p.pad_type = PadType::THT;
+        p.shape = PadShape::Circle { diameter: 1.8 };
+        p.drill = Some(vcad_ir::ecad::DrillSpec {
+            diameter: 1.0,
+            oval: false,
+            oval_height: None,
+        });
+        p.layers = vec![PcbLayer::FCu, PcbLayer::BCu];
+        p
+    }
+
+    fn courtyard_hits(pcb: &Pcb) -> Vec<DrcViolation> {
+        check_drc(pcb)
+            .into_iter()
+            .filter(|x| x.rule == DrcRuleType::CourtyardOverlap)
+            .collect()
+    }
+
+    /// torc A2.5 regression: a rear SMD resistor landed over a front THT
+    /// capacitor's pads. A through-hole pad goes through the board, so this is
+    /// a collision even though the parts are on opposite sides.
+    #[test]
+    fn rear_smd_over_front_tht_pad_collides() {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.vias.clear();
+        pcb.footprints = vec![
+            footprint(
+                "C31",
+                (44.0, 46.0),
+                0.0,
+                vec![
+                    tht_pad("1", (-2.5, 0.0), "A"),
+                    tht_pad("2", (2.5, 0.0), "B"),
+                ],
+            ),
+            footprint(
+                "R30",
+                (41.5, 46.0),
+                0.0,
+                vec![smd_pad("1", (0.0, 0.0), "C")],
+            ),
+        ];
+        pcb.footprints[1].front = false;
+        let hits = courtyard_hits(&pcb);
+        assert_eq!(hits.len(), 1, "rear SMD over a front THT pad: {hits:?}");
+        assert!(hits[0].message.contains("R30") && hits[0].message.contains("C31"));
+    }
+
+    /// The reverse: a front part over a rear THT part's pads.
+    #[test]
+    fn front_smd_over_rear_tht_pad_collides() {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.vias.clear();
+        pcb.footprints = vec![
+            footprint("R1", (47.5, 46.0), 0.0, vec![smd_pad("1", (0.0, 0.0), "C")]),
+            footprint(
+                "J1",
+                (45.0, 46.0),
+                0.0,
+                vec![
+                    tht_pad("1", (-2.5, 0.0), "A"),
+                    tht_pad("2", (2.5, 0.0), "B"),
+                ],
+            ),
+        ];
+        pcb.footprints[1].front = false;
+        assert_eq!(
+            courtyard_hits(&pcb).len(),
+            1,
+            "front SMD over a rear THT pad"
+        );
+    }
+
+    /// Opposite sides, the SMD part sits between the THT pads with room to
+    /// spare: no collision (the THT body itself is on the other side).
+    #[test]
+    fn opposite_side_smd_clear_of_tht_pads_is_fine() {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.vias.clear();
+        pcb.footprints = vec![
+            footprint(
+                "C31",
+                (44.0, 46.0),
+                0.0,
+                vec![
+                    tht_pad("1", (-5.0, 0.0), "A"),
+                    tht_pad("2", (5.0, 0.0), "B"),
+                ],
+            ),
+            footprint(
+                "R30",
+                (44.0, 46.0),
+                0.0,
+                vec![smd_pad("1", (0.0, 0.0), "C")],
+            ),
+        ];
+        pcb.footprints[1].front = false;
+        let hits = courtyard_hits(&pcb);
+        assert!(hits.is_empty(), "clear of the THT pads: {hits:?}");
     }
 
     /// The exemption is footprint-scoped: two pads of DIFFERENT footprints at
