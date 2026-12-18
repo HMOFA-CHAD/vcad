@@ -1,14 +1,20 @@
-//! The raster tier: the baked triangles drawn at the canvas's own resolution
-//! while things move, so a drag is sharp and steady; the path tracer takes
-//! over once they stop.
+//! The raster tier: the baked triangles drawn at the canvas's own
+//! resolution. It is the picture by default, moving and at rest; the path
+//! tracer takes over at rest only when the page asks for `trace`.
 //!
 //! It reads nothing the tracer owns. It keeps its own copy of the triangle
 //! slab (the same 64-byte records, so a tool chunk is one more write) and of
 //! the material table, takes each instance's pose from the rig every frame,
-//! and is lit by the studio's own area lights and room fill. What it leaves
-//! out is everything the tracer is for: bounce light, soft self-shadowing,
-//! the bevel and grain finish. It is a stand-in that has to agree with the
-//! tracer's frame on shape exactly and on tone closely, not a second look.
+//! and is lit by the studio's own area lights and room fill. Shadows:
+//! - floor: the product flattened from each panel into a coverage map and a
+//!   blocker-height map, blurred into a pyramid; each floor pixel reads the
+//!   level its panel's penumbra width calls for there;
+//! - product: half-size SSAO plus PCSS shadow maps from the key and
+//!   overhead panels, evaluated in the same half-size pass and blurred and
+//!   upsampled with it.
+//!
+//! What it leaves out: inter-reflection (a fitted bounce term stands in),
+//! the bevel and grain finish.
 //!
 //! Output is the tracer's: straight-alpha colour, AgX, display-encoded by
 //! `pow(1/2.2)`, so the viewer's blit lays it over the page as it does a

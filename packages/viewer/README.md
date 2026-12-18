@@ -76,12 +76,13 @@ Behaviour worth knowing:
   the canvas's own resolution with 4× MSAA: the same baked triangles, poses
   and colourway, lit by the studio's own panels (GGX and Lambert, their size
   widening the highlights), a bounce term fitted to the traced frame's mean
-  luminance, AgX, and a floor shadow made by flattening the product onto
-  the floor from each panel and blurring it into a penumbra, weighted per
-  panel as the tracer's catcher is. About 3 ms a frame at 1920×1600 on an
-  M-series Mac. It has no self-shadowing, inter-reflection, bevel or grain:
-  it is a stand-in that matches the traced frame's silhouette and tone, not
-  a second look. `crates/vcad-viewer-wasm/src/raster.rs`.
+  luminance, AgX, and shadows: on the floor, the product flattened from
+  each panel, keeping its blocker's height, and blurred into a pyramid read
+  at the penumbra width that height gives (sharp at contact, softening with
+  height); on the product, half-size screen-space ambient occlusion and
+  soft shadow maps from the key and overhead panels. Measured at about
+  3.8 ms a frame at 1920×1600 on an M-series Mac, against 3.4 ms with the
+  floor-only shadow. It has no inter-reflection, bevel or grain. `crates/vcad-viewer-wasm/src/raster.rs`.
 - **With `trace: true`, at rest the light comes first.** 100 ms after the last change the
   tracer starts at half the canvas's size (a quarter of the cost a
   sample), and each band it finishes is shown as light laid onto the sharp
