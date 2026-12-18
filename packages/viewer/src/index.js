@@ -346,6 +346,8 @@ const MIN_MOVE_MS = 1400;
 const HOLD_MS = 6000; // the most a pose is held; it moves on sooner once the picture has settled
 const HOLD_AFTER_SETTLE_MS = 1500;
 const RESUME_MS = 3000; // after a hand lets go, before the loop picks up again
+const FIT_EASE_OUT_MS = 70; // 'product' fit: time constant backing off (the arm reaching out)
+const FIT_EASE_IN_MS = 320; // and closing in
 const GRAB_RADIUS_PX = 56; // how close to the tool a press grabs it (CSS px)
 
 const ease = (t) => 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, t)));
@@ -392,8 +394,8 @@ class Viewer {
     // Framing: 'scene' (the scene's camera, backing off on a narrow canvas) or 'product' (the arm, its tool and the
     // showcase loop's reach fitted to the canvas whatever its shape, `fitMargin` of it left clear on each side).
     this.fit = opts.fit === 'product' ? 'product' : 'scene';
-    this.fitMargin = opts.fitMargin ?? 0.08;
-    this._envelope = null;
+    this.fitMargin = opts.fitMargin ?? 0.06;
+    this._fitCur = null; // the framing drawn: { target, d }, easing toward the pose's
     // The studio look: the product on the page colour, rig turning with the camera, shadow-only floor.
     this.studio = STUDIO_THEMES[opts.studio] ? opts.studio : null;
     // A number for every theme, or omitted for each theme's own (STUDIO_EXPOSURE).
@@ -574,7 +576,7 @@ class Viewer {
     if (!(this.colorway in manifest.colorways)) this.colorway = manifest.defaultColorway ?? ways[0];
     this.renderer.setMaterialBase(ways.indexOf(this._way()) * perWay);
     this.kin = new Kinematics(manifest);
-    this._envelope = null;
+    this._fitCur = null;
     // A move or a hand from the old rig means nothing on this one.
     this.hand = null;
     if (this.player) this.player.from = null;
@@ -692,8 +694,7 @@ class Viewer {
       if (token !== this.toolToken) return; // a later setTool won
     }
     this.tool = id;
-    this._envelope = null;
-    if (this.fit === 'product') this._applyCamera();
+    this._fitKick();
     this._showTool();
     this._applyStudio();
     this._reach();
@@ -721,6 +722,7 @@ class Viewer {
     q.forEach((v, k) => {
       if (v !== this.kin.q[k]) this.kin.q[k] = this.renderer.setAngle(k, v);
     });
+    this._fitKick();
   }
 
   async loadScene(url) {
@@ -752,6 +754,7 @@ class Viewer {
     this.stop();
     const rad = this.renderer.setAngle(joint.link, degrees * DEG);
     this.kin.q[joint.link] = rad;
+    this._fitKick();
     this._invalidate();
     return rad / DEG;
   }
@@ -785,6 +788,7 @@ class Viewer {
   // Offsets are pulled back toward the baked pose until the tool stays well inside the frame,
   // whatever the canvas shape or the scene's camera.
   _poseAngles(pose) {
+    // The 'product' fit follows the arm wherever it goes: nothing to pull back.
     for (let k = 1; k > 0.05; k *= 0.7) {
       const q = this.kin.q.slice();
       for (const j of this.scene.manifest.joints) {
@@ -792,7 +796,7 @@ class Viewer {
         const short = j.name.split('_')[0];
         q[j.link] = this.kin.clamp(j.link, this.kin.home[j.link] + k * (pose[short] ?? 0) * DEG);
       }
-      if (this._inFrame(q)) return q;
+      if (this.fit === 'product' || this._inFrame(q)) return q;
     }
     return null;
   }
@@ -938,14 +942,11 @@ class Viewer {
     this.view.azimuth = ((((this.view.azimuth + 180) % 360) + 360) % 360) - 180;
   }
 
-  // World points the 'product' fit keeps in frame: the corners of every arm instance and the shown tool's, at the
-  // baked pose. Not the motion loop's reach: its J1 sweep would make a tall canvas width-bound and the arm small;
-  // the loop pulls its moves back instead until the tool stays in this frame (_poseAngles). Cached until the
-  // scene, tool or fit changes.
+  // World points the 'product' fit keeps in frame: the corners of every arm instance and the shown tool's, posed as
+  // the arm is now (rest-frame bounds through each link's transform).
   _productPoints() {
-    if (this._envelope) return this._envelope;
     const m = this.scene.manifest;
-    const qs = [m.joints.reduce((q, j) => ((q[j.link] = this.kin.home[j.link]), q), this.kin.q.slice())];
+    const qs = [this.kin.q];
     const shown = m.instances.filter((n) => !isSet(n) && (n.tool === undefined || n.tool === (this.tool ?? null)));
     const pts = [];
     for (const q of qs) {
@@ -955,7 +956,7 @@ class Viewer {
         for (let c = 0; c < 8; c++) pts.push(apply(M, [n.bounds[c & 1][0], n.bounds[(c >> 1) & 1][1], n.bounds[(c >> 2) & 1][2]]));
       }
     }
-    return (this._envelope = pts);
+    return pts;
   }
 
   // Target and distance that fit `pts` in the frustum looking along `f` (unit) with right `r` and up `u`.
@@ -992,10 +993,21 @@ class Viewer {
     return { target, d };
   }
 
+  // Another eased framing step next frame (the 'product' fit), while the framing is still on its way.
+  _fitKick() {
+    if (this.fit !== 'product' || this._fitRaf || this.dead) return;
+    this._fitRaf = requestAnimationFrame(() => {
+      this._fitRaf = 0;
+      if (this.dead || !this.scene) return;
+      this._applyCamera();
+      this._invalidate();
+    });
+  }
+
   setFit(mode) {
     if (this.dead) return;
     this.fit = mode === 'product' ? 'product' : 'scene';
-    this._envelope = null;
+    this._fitCur = null;
     if (this.scene) {
       this._applyCamera();
       this._invalidate();
@@ -1016,7 +1028,21 @@ class Viewer {
     if (this.fit === 'product' && this.kin) {
       const f0 = scale(back, -1);
       const r0 = norm(cross(f0, [0, 0, 1]));
-      ({ target, d } = this._fitPoints(this._productPoints(), f0, r0, cross(r0, f0), tan, aspect));
+      const goal = this._fitPoints(this._productPoints(), f0, r0, cross(r0, f0), tan, aspect);
+      // Ease toward the pose's framing, backing off quicker than closing in so a move clips for a frame at most.
+      const now = performance.now();
+      let cur = this._fitCur;
+      if (!cur) cur = goal;
+      else {
+        const dt = Math.min(100, now - this._fitT);
+        const a = 1 - Math.exp(-dt / (goal.d > cur.d ? FIT_EASE_OUT_MS : FIT_EASE_IN_MS));
+        cur = { target: add(cur.target, scale(sub(goal.target, cur.target), a)), d: cur.d + (goal.d - cur.d) * a };
+      }
+      this._fitT = now;
+      this._fitCur = cur;
+      ({ target, d } = cur);
+      const off = Math.abs(goal.d - cur.d) + Math.hypot(...sub(goal.target, cur.target));
+      if (off > 0.2) this._fitKick();
     }
     const [tx, ty, tz] = target;
     const eye = [tx + d * back[0], ty + d * back[1], tz + d * back[2]];
