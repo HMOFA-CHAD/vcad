@@ -60,7 +60,9 @@ MATTE_BLACK = [0.025, 0.025, 0.027, 0.0, 0.8]
 WHITE_PLASTIC = [0.80, 0.79, 0.77, 0.0, 0.3]
 # name: (material, colourways it applies in, None for every one)
 OVERRIDES = {'skin': [(MATTE_BLACK, {'black'}), (WHITE_PLASTIC, {'white'})],
-             'joint': [(MATTE_BLACK, {'black'}), (WHITE_PLASTIC, {'white'})], 'tool_g_shell': [(MATTE_BLACK, None)]}
+             'joint': [(MATTE_BLACK, {'black'}), (WHITE_PLASTIC, {'white'})],
+             'drum': [(WHITE_PLASTIC, {'white'})], 'puck': [(WHITE_PLASTIC, {'white'})],   # the base, white too
+             'tool_g_shell': [(MATTE_BLACK, None)]}
 CHUK_FACE = -6.0                           # gen_chuk's interface plane (-T_AD), where a tool's chuk plate top sits
 GRID = 128.0                               # positions snap to 1/128 mm
 CREASE_DEG = 38.0                          # corners sharper than this stay sharp
