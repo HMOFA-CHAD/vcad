@@ -204,6 +204,11 @@ pub struct RouteAllResult {
     /// carried by its plane, so its pads were stitched to the plane instead of
     /// traced to each other. Empty when nothing was synthesized.
     pub zones: Vec<Zone>,
+    /// Pours the router synthesized and then withdrew, one line each naming
+    /// the net, the layer and why (see [`route_all_with_opts`]). Each is also
+    /// logged at `warn`, so a withdrawn pour is never silent.
+    #[serde(default)]
+    pub withdrawn_pours: Vec<String>,
 }
 
 /// Knobs for [`route_all_with_opts`].
@@ -1335,6 +1340,7 @@ fn route_all_once(
         diagnostics,
         routability,
         zones: synthesized,
+        withdrawn_pours: Vec::new(),
     }
 }
 
@@ -1372,25 +1378,52 @@ fn withdraw_stranding_pours(
     };
     let mut best = route(opts);
     let mut retry = opts.clone();
+    let mut withdrawn: Vec<String> = Vec::new();
+    let mut withdraw = |zones: &[Zone], nets: Option<&[String]>, why: &str| {
+        for z in zones {
+            if nets.is_some_and(|n| !n.contains(&z.net)) {
+                continue;
+            }
+            let line = format!("pour {} on {:?} withdrawn: {why}", z.net, z.layer);
+            log::warn!("{line}");
+            withdrawn.push(line);
+        }
+    };
     // Each pass excludes at least one more net, so this ends.
     loop {
         let open = stranded(&best);
         if open.is_empty() {
             break;
         }
-        log::info!("pour synthesis: withdrawing pours that stranded {open:?}");
+        withdraw(
+            &best.zones,
+            Some(&open),
+            "its net stayed open with the pour (routed without it)",
+        );
         retry.pour_policy.excluded_nets.extend(open);
         best = route(&retry);
     }
     if best.zones.is_empty() || best.unrouted_nets.is_empty() {
+        best.withdrawn_pours = withdrawn;
         return best;
     }
     let mut no_pours = opts.clone();
     no_pours.pour_policy.enabled = false;
-    let bare = route(&no_pours);
+    let mut bare = route(&no_pours);
     if bare.unrouted_nets.len() < best.unrouted_nets.len() {
+        withdraw(
+            &best.zones,
+            None,
+            &format!(
+                "a pour-free route left {} nets open instead of {}",
+                bare.unrouted_nets.len(),
+                best.unrouted_nets.len()
+            ),
+        );
+        bare.withdrawn_pours = withdrawn;
         return bare;
     }
+    best.withdrawn_pours = withdrawn;
     best
 }
 
@@ -6349,6 +6382,7 @@ mod tests {
             diagnostics: Vec::new(),
             routability: 1.0,
             zones: zones.iter().map(|n| plane(n, PcbLayer::FCu)).collect(),
+            withdrawn_pours: Vec::new(),
         }
     }
 
@@ -6369,6 +6403,12 @@ mod tests {
         assert_eq!(policies.len(), 2, "one retry, excluding the stranded net");
         assert!(got.unrouted_nets.is_empty());
         assert!(got.zones.iter().all(|z| z.net != "VBUS"), "{:?}", got.zones);
+        assert_eq!(got.withdrawn_pours.len(), 1, "{:?}", got.withdrawn_pours);
+        assert!(
+            got.withdrawn_pours[0].starts_with("pour VBUS on FCu withdrawn: its net stayed open"),
+            "{:?}",
+            got.withdrawn_pours
+        );
     }
 
     /// When the pours aren't the stranded nets but other nets stay open, a
@@ -6384,6 +6424,10 @@ mod tests {
             }
         });
         assert!(better.zones.is_empty() && better.unrouted_nets.is_empty());
+        assert_eq!(
+            better.withdrawn_pours,
+            vec!["pour GND on FCu withdrawn: a pour-free route left 0 nets open instead of 1"]
+        );
         let tie = withdraw_stranding_pours(&opts, |o| {
             if o.pour_policy.enabled {
                 route_result(&["GND"], &["SIG"])
@@ -6392,6 +6436,7 @@ mod tests {
             }
         });
         assert_eq!(tie.zones.len(), 1, "a tie keeps the pour");
+        assert!(tie.withdrawn_pours.is_empty());
     }
 
     /// The routed claim is fail-closed: a pad DRC sees stranded makes its net
