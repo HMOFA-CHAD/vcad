@@ -1155,6 +1155,7 @@ impl Renderer {
                 &packed.triangles,
                 &packed.materials,
                 &scene::grain_from_flat(materials),
+                &scene::axes_from_links(links),
             );
         }
         self.raster_lights = packed.lights.clone();

@@ -102,7 +102,7 @@ impl<'a> From<&'a SlabScene> for SceneRef<'a> {
 pub const MATERIAL_FLOATS: usize = 8;
 
 /// Materials from the loader's flat table: `r g b metallic roughness
-/// clearcoat clearcoat_roughness grain` each, linear colour. Everything else
+/// clearcoat clearcoat_roughness finish` each, linear colour. Everything else
 /// is the renderer's default dielectric; the grain is the raster tier's
 /// (see [`grain_from_flat`]), not the tracer's.
 pub fn materials_from_flat(flat: &[f32]) -> Result<Vec<GpuMaterial>, String> {
@@ -124,13 +124,29 @@ pub fn materials_from_flat(flat: &[f32]) -> Result<Vec<GpuMaterial>, String> {
         .collect())
 }
 
-/// Each material's moulded grain from the loader's flat table (its eighth
-/// float): 0 for a smooth surface, 1 for a fine spark-eroded texture.
+/// Each material's finish from the loader's flat table (its eighth float):
+/// 0 smooth; positive a moulded grain (1 full); negative turned, grooves
+/// round the nearest joint axis (-1 full anisotropy).
 pub fn grain_from_flat(flat: &[f32]) -> Vec<f32> {
     flat.as_chunks::<MATERIAL_FLOATS>()
         .0
         .iter()
-        .map(|m| m[7].clamp(0.0, 2.0))
+        .map(|m| m[7].clamp(-2.0, 2.0))
+        .collect()
+}
+
+/// The moving joints' axes from the loader's link table (parent, axis xyz,
+/// origin xyz, min, max per link), in the rest frame: origin then unit
+/// direction, for the raster tier's turned surfaces.
+pub fn axes_from_links(links: &[f32]) -> Vec<[f32; 6]> {
+    links
+        .as_chunks::<{ crate::rig::LINK_FLOATS }>()
+        .0
+        .iter()
+        .filter_map(|l| {
+            let len = (l[1] * l[1] + l[2] * l[2] + l[3] * l[3]).sqrt();
+            (len > 1e-9).then(|| [l[4], l[5], l[6], l[1] / len, l[2] / len, l[3] / len])
+        })
         .collect()
 }
 

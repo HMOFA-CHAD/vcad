@@ -72,6 +72,10 @@ RENAME = {'ls_insert_': ('joint', 'insert')}
 # (lymb's finish table, LYMB-SKIN-DFM.md, 2026-12-18; Cam: "bead blasted isn't right"). Only raw prints are
 # grained, and their 0.1 mm grain is below a pixel here.
 GRAIN = {}
+# Turned finish (a negative eighth float, its size the anisotropy): the drums and their caps are turned 6061, anodised,
+# ~0.1 mm pitch, barely there, only drawing the highlight out across the turning (lymb). Metal drums only: on the
+# white colourway the drum is white plastic.
+TURNED = {'drum': 1.0}
 # Comparison variants, baked as extra colourways "<colourway>~<variant>" when listed: b = cap rings in the accent
 # orange (now the default), split = satin drums, bead-blast links/base, one colour.
 VARIANTS = ()           # none baked now: Cam picked accent B + single finish (2026-12-18); was ('b', 'split', 'b+split')
@@ -625,7 +629,10 @@ def bake(name, out_root, work_root):
         for m in mat_names:
             r = [round(v, 4) for v in t[m]][:7]
             r += [0.0] * (7 - len(r))
-            out.append(r + [GRAIN.get(m, 0.0)])
+            finish = GRAIN.get(m, 0.0)
+            if m in TURNED and r[3] >= 0.3:
+                finish = -TURNED[m]
+            out.append(r + [finish])
         return out
 
     def variant(t, v):

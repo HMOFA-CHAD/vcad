@@ -167,7 +167,7 @@ Behaviour worth knowing:
 | `links` | `{ name, parent, origin, joint?, axis?, range? }`: each joint turns its link about `axis` through `origin`, both in the rest pose, and the chain composes parent first. |
 | `joints` | `{ name, link, range: [lo, hi] degrees, value }`; `value` is the pose the scene opens in. |
 | `instances` | `{ name, link, root, bounds, tool? }`: one BLAS each. `tool: "<id>"` shows only while that tool is mounted, `tool: null` only while none is. |
-| `materials`, `colorways`, `defaultColorway`, `variants?` | Material names, and per colourway one row per material: `[r, g, b, metallic, roughness, clearcoat, clearcoat_roughness, grain]` (linear). `grain` (0 none, 1 full) gives the raster tier a fine moulded texture, fixed to the part and faded out where it would be finer than a pixel; the tracer ignores it. |
+| `materials`, `colorways`, `defaultColorway`, `variants?` | Material names, and per colourway one row per material: `[r, g, b, metallic, roughness, clearcoat, clearcoat_roughness, finish]` (linear). `finish` is raster-only and the tracer ignores it. A positive value (1 full) gives a fine moulded grain, fixed to the part and faded out where it would be finer than a pixel. A negative value makes the surface turned (-1 full): its highlight is drawn out across grooves that run round the nearest joint axis, both on barrels and on faced ends. |
 | `tools` | `{ id: { nodes, triangles } }`, each `{ url, bytes, offset, stride, filter }`: bytes to write into the slab at `offset`. |
 | `mount` | The tool mount: `{ link, origin, rotation }`, the frame a tool's geometry was placed in on that link. |
 | `camera` | `{ target, distance, fov, aspect, azimuth, elevation, elevationRange }` |

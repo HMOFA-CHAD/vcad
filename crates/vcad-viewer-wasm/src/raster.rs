@@ -33,7 +33,10 @@ pub const MAX_LIGHTS: usize = 4;
 const SAMPLES: u32 = 4;
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const UNIFORM_BYTES: u64 = 4 * (8 * 4 + 4 * 4 * MAX_LIGHTS as u64 + 4 * 4 * CASTERS as u64);
+const UNIFORM_BYTES: u64 =
+    4 * (8 * 4 + 4 * 4 * MAX_LIGHTS as u64 + 4 * 4 * CASTERS as u64 + 4 * 2 * MAX_AXES as u64);
+/// The most joint axes a turned surface is matched against.
+pub const MAX_AXES: usize = 8;
 /// The lights that cast shadows onto the product itself: the key and the
 /// overhead panel (the two rims are thin strips low down, their shadows
 /// slight).
@@ -65,6 +68,9 @@ struct U {
     // to uv per unit at unit depth (w far, and the light's half-size),
     // forward (w 1 when it casts).
     views: array<View, 2>,
+    // The joint axes in the rest frame (the parts' own): origin (w 1 when
+    // the slot is used) then unit direction, for turned surfaces' grooves.
+    axes: array<vec4<f32>, 16>,
 }
 struct View { eye: vec4<f32>, right: vec4<f32>, up: vec4<f32>, fwd: vec4<f32> }
 struct Tri {
@@ -89,6 +95,9 @@ struct V {
     @location(2) @interpolate(flat) material: u32,
     // The point in its part's own frame (mm), for surface grain that stays on the part as it moves.
     @location(3) local: vec3<f32>,
+    // A turned surface's groove direction (world), round the joint axis it
+    // was turned about; zero where there is none.
+    @location(4) groove: vec3<f32>,
 }
 
 fn oct(bits: u32) -> vec3<f32> {
@@ -113,7 +122,7 @@ fn clip_of(w: vec3<f32>) -> vec4<f32> {
     );
 }
 
-struct Corner { ok: bool, world: vec3<f32>, normal: vec3<f32>, material: u32, local: vec3<f32> }
+struct Corner { ok: bool, world: vec3<f32>, normal: vec3<f32>, material: u32, local: vec3<f32>, groove: vec3<f32> }
 
 // Triangle corner `vi` in the world, or not ok for a hidden instance or an
 // unused slot of the slab's spare room (two corners equal).
@@ -136,6 +145,29 @@ fn corner(vi: u32) -> Corner {
     c.normal = vec3<f32>(dot(pose.r0.xyz, n), dot(pose.r1.xyz, n), dot(pose.r2.xyz, n));
     c.material = u32(u.misc.x) + t.material;
     c.local = lp;
+    // Turned about the joint axis whose barrel or face this is: a barrel's
+    // normal points away from its axis, a faced end's lies along it; nearer
+    // axes win a tie. The grooves run round that axis either way.
+    var best = 1e9;
+    var g = vec3<f32>(0.0);
+    for (var a = 0u; a < 8u; a++) {
+        let o = u.axes[2u * a];
+        if o.w < 0.5 { continue; }
+        let ax = u.axes[2u * a + 1u].xyz;
+        let d = lp - o.xyz;
+        let radial = d - ax * dot(d, ax);
+        let rl = length(radial);
+        if rl < 1e-3 { continue; }
+        let barrel = 1.0 - abs(dot(n, radial / rl));
+        let face = 1.0 - abs(dot(n, ax));
+        let score = min(barrel, face) + rl / 400.0;
+        if score < best {
+            best = score;
+            g = cross(ax, radial / rl);
+        }
+    }
+    if best > 0.35 { g = vec3<f32>(0.0); }
+    c.groove = vec3<f32>(dot(pose.r0.xyz, g), dot(pose.r1.xyz, g), dot(pose.r2.xyz, g));
     c.ok = true;
     return c;
 }
@@ -150,6 +182,7 @@ fn corner(vi: u32) -> Corner {
     o.normal = c.normal;
     o.material = c.material;
     o.local = c.local;
+    o.groove = c.groove;
     return o;
 }
 
@@ -473,6 +506,9 @@ const WRAP: f32 = 0.5;
 const GRAIN_CELL: f32 = 0.9;
 const GRAIN_DEPTH: f32 = 0.08;
 const GRAIN_ROUGH: f32 = 0.25;
+// Turned finish (materials whose finish < 0): how far a strength of 1 draws
+// the lobe out across the grooves and in along them (alpha x / and / this).
+const TURN_SPREAD: f32 = 3.0;
 const SCATTER_TINT: vec3<f32> = vec3<f32>(1.0, 0.93, 0.85);
 const LOOK_POWER: f32 = 1.35;
 const LOOK_SATURATION: f32 = 1.1;
@@ -562,10 +598,18 @@ fn ao_at(pos: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
     let v = normalize(u.eye.xyz - i.world);
     var n0 = normalize(i.normal);
     if dot(n0, v) < 0.0 { n0 = -n0; }
-    let gr = grain_normal(n0, i.world, i.local, m.color.w);
+    // The material's finish: grain when positive, turned (anisotropic) when
+    // negative, its size the strength.
+    let grain = max(m.color.w, 0.0);
+    let gr = grain_normal(n0, i.world, i.local, grain);
     var n = gr.xyz;
     if dot(n, v) < 0.0 { n = n0; }
-    let rough = clamp(m.params.y * (1.0 + GRAIN_ROUGH * m.color.w * gr.w), 0.04, 1.0);
+    let rough = clamp(m.params.y * (1.0 + GRAIN_ROUGH * grain * gr.w), 0.04, 1.0);
+    // Turned: the highlight drawn out across the grooves, tight along them.
+    var tg = i.groove - n * dot(i.groove, n);
+    let turned = select(0.0, -m.color.w, m.color.w < 0.0 && dot(tg, tg) > 1e-6);
+    tg = select(vec3<f32>(1.0, 0.0, 0.0), normalize(tg), dot(tg, tg) > 1e-6);
+    let bg = cross(n, tg);
     let nv = max(dot(n, v), 1e-3);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let diffuse = albedo * (1.0 - metallic);
@@ -621,11 +665,26 @@ fn ao_at(pos: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
         let nls = dot(n, ls);
         if nls <= 0.0 { continue; }
         let a0 = rough * rough;
-        let a = clamp(a0 + min(hu, hv) / (2.0 * dist_s), 0.0, 1.0);
+        let widen = min(hu, hv) / (2.0 * dist_s);
+        let a = clamp(a0 + widen, 0.0, 1.0);
         let norm = (a0 / a) * (a0 / a);
         let h = normalize(ls + v);
         let fh = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
-        let spec = ggx_d(max(dot(n, h), 0.0), a) * smith(nv, nls, a) / (4.0 * nv * nls) * norm;
+        var spec = ggx_d(max(dot(n, h), 0.0), a) * smith(nv, nls, a) / (4.0 * nv * nls) * norm;
+        if turned > 0.0 {
+            // Anisotropic GGX: alpha along the grooves (t) and across them (b).
+            let k = 1.0 + TURN_SPREAD * turned;
+            let at0 = max(a0 / k, 0.002);
+            let ab0 = min(a0 * k, 1.0);
+            let at = clamp(at0 + widen, 0.0, 1.0);
+            let ab = clamp(ab0 + widen, 0.0, 1.0);
+            let x = dot(h, tg) / at;
+            let y = dot(h, bg) / ab;
+            let z = dot(n, h);
+            let q = x * x + y * y + z * z;
+            let dd = 1.0 / (PI * at * ab * q * q);
+            spec = dd * smith(nv, nls, sqrt(at * ab)) / (4.0 * nv * nls) * (at0 * ab0) / (at * ab);
+        }
         c += e * nls * fh * spec;
     }
     // What the tracer gets from bounces: the light the panels put on the
@@ -762,6 +821,8 @@ pub struct Raster {
     uniform: wgpu::Buffer,
     tris: Option<wgpu::Buffer>,
     tri_count: u32,
+    /// The joint axes (origin, unit direction) turned surfaces are matched against.
+    axes: Vec<[f32; 6]>,
     mats: Option<wgpu::Buffer>,
     poses: Option<wgpu::Buffer>,
     /// Per slot: [`MOTION`] at the canvas's size, [`LIGHT`] at the trace's.
@@ -1172,6 +1233,7 @@ impl Raster {
             uniform,
             tris: None,
             tri_count: 0,
+            axes: Vec::new(),
             mats: None,
             poses: None,
             targets: [None, None],
@@ -1187,7 +1249,9 @@ impl Raster {
         triangles: &[u8],
         materials: &[GpuMaterial],
         grain: &[f32],
+        axes: &[[f32; 6]],
     ) {
+        self.axes = axes.iter().take(MAX_AXES).copied().collect();
         let tris = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer raster triangles"),
             size: triangles.len().max(64) as u64,
@@ -1378,6 +1442,11 @@ impl Raster {
         // The casters' views: from each light's centre toward the focus,
         // just wide enough to take it in.
         let base = 32 + 16 * MAX_LIGHTS;
+        let at_axes = base + 16 * CASTERS;
+        for (k, a) in self.axes.iter().enumerate() {
+            let at = at_axes + 8 * k;
+            u[at..at + 8].copy_from_slice(&[a[0], a[1], a[2], 1.0, a[3], a[4], a[5], 0.0]);
+        }
         if let Some((focus, radius)) = frame.focus {
             for (k, l) in frame.lights.iter().take(CASTERS).enumerate() {
                 let eye = [l.center[0], l.center[1], l.center[2]];
