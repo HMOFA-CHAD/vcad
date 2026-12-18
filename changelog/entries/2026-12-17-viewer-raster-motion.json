@@ -1,0 +1,14 @@
+{
+  "id": "2026-12-17-viewer-raster-motion",
+  "version": "0.11.0",
+  "date": "2026-12-17",
+  "category": "feat",
+  "title": "Viewer: sharp full-resolution motion, full-size traces at rest",
+  "summary": "The web viewer draws motion with a raster tier at full canvas resolution (MSAA, studio lights, floor shadow) and traces at rest at full size, in bands a drag never waits long behind.",
+  "features": [
+    "rendering",
+    "raytrace",
+    "webgpu"
+  ],
+  "mcpTools": []
+}

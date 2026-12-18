@@ -296,6 +296,13 @@ const DENOISE_SIGMA: f32 = 0.4;
 /// within their surface like any other.
 const KEEP_EDGES_FROM: f32 = 12.0;
 
+/// The raster tier's bounce, fitted to the traced frame's mean luminance
+/// over the product (the Pro, white, dark theme).
+const RASTER_BOUNCE: f32 = 0.09;
+/// The raster tier's floor-shadow blur, fitted to the traced shadow's
+/// spread (the Pro, light theme).
+const RASTER_SOFTNESS: f32 = 0.35;
+
 /// The samples a motion-blended frame is treated as holding, for the
 /// denoise's tolerance: the blend keeps about 1/0.15 frames.
 const MOTION_SAMPLES: f32 = 4.0;
@@ -479,6 +486,12 @@ pub struct Renderer {
     denoise_params: [wgpu::Buffer; 4],
     /// Whether still frames are denoised (`setDenoise`).
     denoise_on: bool,
+    /// The raster tier (see [`crate::raster`]); taken out while it draws.
+    raster: Option<crate::raster::Raster>,
+    /// The scene's own lights, for the raster tier outside the studio.
+    raster_lights: Vec<kosm_render::gpu::GpuAreaLight>,
+    /// The rectangle passes trace (`setTile`), or the whole frame.
+    tile: Option<[u32; 4]>,
     taa_layout: wgpu::BindGroupLayout,
     taa_params: wgpu::Buffer,
     /// Which history frame holds the latest blend; `None` when there is no
@@ -537,7 +550,12 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
     return o;
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
-    return vec4<f32>(resolve(textureSampleLevel(src, smp, v.uv, 0.0), b.hdr.z > 0.5), 1.0);
+    var t = textureSampleLevel(src, smp, v.uv, 0.0);
+    // hdr.z 2: a premultiplied source (the raster tier's resolve).
+    if b.hdr.z > 1.5 {
+        t = vec4<f32>(select(vec3<f32>(0.0), t.rgb / max(t.a, 1e-4), t.a > 1e-4), t.a);
+    }
+    return vec4<f32>(resolve(t, b.hdr.z > 0.5 && b.hdr.z < 1.5), 1.0);
 }
 // One source texel to what the canvas shows. `composited`: it is already
 // over the page (the motion blend), with coverage in .a.
@@ -826,6 +844,9 @@ impl Renderer {
             denoise_layout,
             denoise_params,
             denoise_on: true,
+            raster: Some(crate::raster::Raster::new(device)),
+            raster_lights: Vec::new(),
+            tile: None,
             taa_layout,
             taa_params,
             blit_bg,
@@ -937,6 +958,15 @@ impl Renderer {
             lights: scene::lights_from_flat(lights)?,
         };
         packed.validate()?;
+        if let Some(r) = self.raster.as_mut() {
+            r.set_scene(
+                &ctx.device,
+                &ctx.queue,
+                &packed.triangles,
+                &packed.materials,
+            );
+        }
+        self.raster_lights = packed.lights.clone();
         let (width, height) = (width.max(1), height.max(1));
         match &mut self.scene {
             Some(res) => {
@@ -1008,6 +1038,9 @@ impl Renderer {
         res.write_geometry(ctx, slab, offset as u64, bytes)
             .map_err(js_err)?;
         if triangles {
+            if let Some(r) = &self.raster {
+                r.write_triangles(&ctx.queue, offset as u64, bytes);
+            }
             let from = offset as usize / crate::rig::TRIANGLE_BYTES;
             let ids: Vec<u32> = triangle_instances(bytes).collect();
             let to = from + ids.len();
@@ -1149,6 +1182,11 @@ impl Renderer {
     }
 
     fn write_blit_uniform(&self, ctx: &GpuContext, composited: bool) {
+        self.write_blit_mode(ctx, composited as u32 as f32);
+    }
+
+    /// `mode`: 0 straight, 1 composited over the page, 2 premultiplied.
+    fn write_blit_mode(&self, ctx: &GpuContext, mode: f32) {
         let extended = self.format == wgpu::TextureFormat::Rgba16Float;
         let u: [f32; 8] = [
             self.page[0],
@@ -1157,7 +1195,7 @@ impl Renderer {
             self.page[3],
             self.headroom,
             extended as u32 as f32,
-            composited as u32 as f32,
+            mode,
             0.0,
         ];
         ctx.queue
@@ -1196,11 +1234,18 @@ impl Renderer {
         // that each pass is a second frame, blended once with the last.
         let blending = self.motion && self.taa_latest.is_some();
         let frame = if blending { 2 } else { frame };
-        if frame == 1 {
+        // A tiled sweep starts over once, at its first tile.
+        let first_tile = self.tile.is_none_or(|t| t[0] == 0 && t[1] == 0);
+        if frame == 1 && first_tile {
             res.reset_accumulation(ctx);
         }
 
         let mut state = GpuRenderState::new(frame);
+        if let Some(t) = self.tile {
+            state.set_scissor(t);
+            // The denoiser reads the whole frame's hits: each tile writes its own.
+            state.set_write_hits(true);
+        }
         if self.motion {
             self.motion_passes = self.motion_passes.wrapping_add(1);
             state.seed = self.motion_passes;
@@ -1462,7 +1507,24 @@ impl Renderer {
         if present {
             self.write_blit_uniform(ctx, self.motion && self.taa_latest.is_some());
         }
-        let frame_tex = match present.then(|| self.surface.get_current_texture()) {
+        if present {
+            self.blit_to_canvas(ctx, shown);
+        }
+        let queue = ctx.queue.clone();
+        Ok(js_sys::Promise::new(&mut |resolve, _reject| {
+            let resolve = Sendable(resolve);
+            queue.on_submitted_work_done(move || {
+                let resolve = resolve;
+                let _ = resolve.0.call0(&JsValue::NULL);
+            });
+        }))
+    }
+
+    /// Put `shown` on the canvas through the blit (whose uniform the caller
+    /// has written). A surface that is not ready (hidden tab, mid-resize) is
+    /// skipped.
+    fn blit_to_canvas(&self, ctx: &GpuContext, shown: &wgpu::TextureView) {
+        let frame_tex = match Some(self.surface.get_current_texture()) {
             Some(
                 wgpu::CurrentSurfaceTexture::Success(t)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(t),
@@ -1514,7 +1576,68 @@ impl Renderer {
             ctx.queue.submit(Some(encoder.finish()));
             ctx.queue.present(frame_tex);
         }
+    }
 
+    /// Trace only `[x, y, w, h]` of the frame from now on (a zero size: all
+    /// of it). A frame traced in tiles is several passes at one frame
+    /// number, each short enough not to hold up the next raster frame; the
+    /// first, at the origin, starts the average over on frame 1.
+    #[wasm_bindgen(js_name = setTile)]
+    pub fn set_tile(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        self.tile = (w > 0 && h > 0).then_some([x, y, w, h]);
+    }
+
+    /// Draw the scene with the raster tier at `width` × `height` (the
+    /// canvas's size) and show it: what a moving frame is. Resolves when the
+    /// GPU is done.
+    #[wasm_bindgen(js_name = renderRaster)]
+    pub fn render_raster(&mut self, width: u32, height: u32) -> Result<js_sys::Promise, JsValue> {
+        let ctx = GpuContext::require().map_err(js_err)?;
+        let rows: Vec<([[f32; 4]; 3], bool)> = self
+            .rig
+            .instance_poses()
+            .iter()
+            .zip(self.rig.instance_visibility())
+            .map(|(p, shown)| {
+                let row = |k: usize| {
+                    [
+                        p.r[k][0] as f32,
+                        p.r[k][1] as f32,
+                        p.r[k][2] as f32,
+                        p.t[k] as f32,
+                    ]
+                };
+                ([row(0), row(1), row(2)], shown)
+            })
+            .collect();
+        let (lights, fill, floor) = match self.studio {
+            Some(st) => {
+                let az = (self.eye[1] - st.center[1]).atan2(self.eye[0] - st.center[0]);
+                (st.lights(az), st.theme.fill(), Some(st.shadow_fade()))
+            }
+            None => (self.raster_lights.clone(), [0.2; 3], None),
+        };
+        let frame = crate::raster::Frame {
+            eye: self.eye,
+            look_at: self.look_at,
+            fov: self.fov,
+            poses: &rows,
+            material_base: self.rig.material_base(),
+            lights: &lights,
+            fill,
+            bounce: RASTER_BOUNCE,
+            floor,
+            softness: RASTER_SOFTNESS,
+        };
+        let size = (width.max(1), height.max(1));
+        let mut raster = self.raster.take();
+        if let Some(r) = raster.as_mut() {
+            if let Some(view) = r.draw(&ctx.device, &ctx.queue, size, &frame) {
+                self.write_blit_mode(ctx, 2.0);
+                self.blit_to_canvas(ctx, view);
+            }
+        }
+        self.raster = raster;
         let queue = ctx.queue.clone();
         Ok(js_sys::Promise::new(&mut |resolve, _reject| {
             let resolve = Sendable(resolve);

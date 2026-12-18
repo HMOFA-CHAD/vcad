@@ -11,6 +11,7 @@
 
 #![warn(missing_docs)]
 
+pub mod raster;
 pub mod rig;
 pub mod scene;
 pub mod studio;

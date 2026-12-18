@@ -46,6 +46,13 @@ const REFINE_PASS_MS = 200;
 // The refine replaces the settle once it has this many samples: with every
 // frame denoised, a sharper picture at 8 beats a softer one at 16.
 const REFINE_SHOWN_FROM = 8;
+// With the raster tier drawing motion, the tracer works only at rest, at
+// the canvas's own size, in bands of about this many pixels: a band is a
+// short pass, so a drag that starts mid-frame waits for one band, not a
+// frame. It is shown from REFINE_SHOWN_FROM samples, until then the raster
+// frame stays up, and stops at REST_SAMPLES.
+const TILE_PIXELS = 400_000;
+const REST_SAMPLES = 96;
 const ORBIT_DEG_PER_PX = 0.35;
 
 // ---------------------------------------------------------------- boot
@@ -378,6 +385,9 @@ class Viewer {
       : highRange ? 2 : 0;
     // Still frames are denoised edge-aware before they are shown (`denoise: false` shows the bare average).
     this.denoise = opts.denoise !== false;
+    // Moving frames are rasterized at the canvas's own resolution and the
+    // tracer takes over at rest (`raster: false` traces them too).
+    this.raster = opts.raster !== false;
     this.kin = null; // Kinematics for the current scene
     this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
     this.hand = null; // { id, plane point, offset } while the tool is held
@@ -1042,15 +1052,76 @@ class Viewer {
     if (this.canvas.clientWidth === 0 || this.canvas.clientHeight === 0) return false;
     if (this.changed) {
       this.changed = false;
+      if (this.phase === 'rest') this.renderer.setTile(0, 0, 0, 0);
       this.phase = 'draft';
       this.frame = 0;
     }
     const still = !this.pointer && !this.hand && performance.now() - this.lastChange >= SETTLE_DELAY_MS;
     // (A settle needs a measured draft pass to size itself: the first few after start-up are waited for.)
-    if (this.phase === 'draft' && still && this.frame > 0 && (this.msPerPixel || this.frame >= 3)) {
+    if (this.phase === 'draft' && still && this.frame > 0 && this.raster) {
+      this.phase = 'rest';
+      this.frame = 0;
+      this.band = 0;
+      this.restShown = false;
+      this.settleStart = performance.now();
+      if (this.motion) this.renderer.setMotion((this.motion = false));
+      this._setRenderSize([this.canvas.width, this.canvas.height]);
+    } else if (this.phase === 'draft' && still && this.frame > 0 && (this.msPerPixel || this.frame >= 3)) {
       this.phase = 'settle';
       this.frame = 0;
       this.settleStart = performance.now();
+    }
+
+    if (this.phase === 'rest') {
+      const [w, h] = this.renderSize;
+      const bands = Math.max(1, Math.ceil((w * h) / TILE_PIXELS));
+      const bh = Math.ceil(h / bands);
+      this._applyCamera();
+      while (this.frame < REST_SAMPLES || this.band > 0) {
+        if (this.band === 0) this.frame++;
+        const y = this.band * bh;
+        const last = this.band === bands - 1;
+        const show = last && this.frame >= REFINE_SHOWN_FROM;
+        this.renderer.setTile(0, y, w, Math.min(bh, h - y));
+        await this.renderer.render(this.frame, show);
+        if (this.dead) return false;
+        this.band = last ? 0 : this.band + 1;
+        if (show && !this.restShown) {
+          this.restShown = true;
+          this.stats.settleMs = performance.now() - this.settleStart;
+          this.stats.settleSize = [w, h];
+          this.stats.samples = this.frame;
+          if (this.player?.settling) {
+            this.player.settling = false;
+            this.player.holdUntil = Math.min(this.player.holdUntil, performance.now() + HOLD_AFTER_SETTLE_MS);
+          }
+          this.emit('settled', { ...this.stats });
+        }
+        // Input lands between bands: hand the GPU back to the raster tier.
+        if (this.changed || this.pointer) return true;
+      }
+      this.renderer.setTile(0, 0, 0, 0);
+      this.phase = 'idle';
+      this.stats.samples = this.frame;
+      this.stats.refineSize = [w, h];
+      return false;
+    }
+
+    if (this.phase === 'draft' && this.raster) {
+      // One raster frame per change; nothing more to do until the next.
+      if (this.frame >= 1) return this.pointer ? false : SETTLE_DELAY_MS;
+      this._applyCamera();
+      const t0 = performance.now();
+      await this.renderer.renderRaster(this.canvas.width, this.canvas.height);
+      if (this.dead) return false;
+      this.frame = 1;
+      this.stats.draftMs = performance.now() - t0;
+      this.stats.draftSize = [this.canvas.width, this.canvas.height];
+      if (!this.isReady) {
+        this.isReady = true;
+        this.emit('ready', { ...this.stats });
+      }
+      return true;
     }
 
     if (this.phase === 'draft') {
@@ -1106,7 +1177,8 @@ class Viewer {
       let last;
       for (let i = 0; i < n; i++) {
         ++this.frame;
-        const show = i === n - 1 && this.frame > SETTLE_HIDDEN_PASSES;
+        // Under a raster frame the settle stays hidden: the refine replaces it.
+        const show = i === n - 1 && this.frame > SETTLE_HIDDEN_PASSES && !this.raster;
         last = this.renderer.render(this.frame, show);
       }
       await last;

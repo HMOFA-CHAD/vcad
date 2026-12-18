@@ -59,6 +59,7 @@
       studio: params.get('studio') ?? undefined,
       hdr: params.has('sdr') ? false : 'auto',
       denoise: !params.has('nodenoise'),
+      raster: !params.has('noraster'),
       studioExposure: params.has('exposure') ? Number(params.get('exposure')) : undefined,
     });
     window.viewer = viewer; // for poking at from the console

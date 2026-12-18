@@ -30,7 +30,7 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | | |
 |---|---|
 | `supported(): Promise<boolean>` | True only if WebGPU is there *and* an adapter and a device come up *and* the tracer's pipeline builds on it. The first call on a machine compiles the shader; call it early. |
-| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, studio? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). Rejects if WebGPU, the device or the scene fails. |
+| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, studio?, hdr?, raster?, denoise? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). `raster` (default `true`): draw motion with the raster tier and trace only at rest; `false` traces motion too. `denoise` (default `true`): denoise traced frames. Rejects if WebGPU, the device or the scene fails. |
 | `viewer.setColorway(id)` | One of the scene's `colorways`. |
 | `viewer.setTool(id \| null)` | One of the scene's `tools`, or `null` for the bare flange. The tool's chunk is fetched the first time it is asked for; the arm is not refetched. |
 | `viewer.loadScene(url): Promise<boolean>` | Swap the scene, keep the camera (and the colourway and tool, where the new scene has them). Never rejects: `false` plus a non-fatal `error` event if the scene could not be loaded, and the old one stays up. |
@@ -46,15 +46,13 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 
 Behaviour worth knowing:
 
-- **Draft, settle, stop.** While the pointer is down or something changed, it
-  traces 1 sample per pass at a reduced size picked to keep a pass near 26 ms.
-  Once nothing has changed for 140 ms it accumulates 64 samples at a larger
-  size (picked from the measured cost so the settle takes a few seconds at
-  most, capped at 0.7 MP and stretched onto the canvas), emits `settled`, and schedules nothing more until
-  the next change. A change made from outside (a tool, a colour) puts four
-  samples into the first frame it shows; a stream of them (a joint on a
-  slider) is treated like a drag. Nothing moves on its own unless `play()` is
-  called, and `play()` refuses under `prefers-reduced-motion`.
+- **Draw, then trace, then stop.** While the pointer is down or something
+  changed, each change is drawn once by the raster tier (below); 100 ms
+  after the last change the tracer takes over, emits `settled` when its
+  first frame is shown, and stops at 96 samples, scheduling nothing more
+  until the next change. A stream of changes (a joint on a slider) is
+  treated like a drag. Nothing moves on its own unless `play()` is called,
+  and `play()` refuses under `prefers-reduced-motion`.
 - **Grabbing** solves damped least squares over every actuated joint but the
   tool roll, toward the point under the finger in the plane facing the camera,
   keeping the tool's axis where it was when grabbed and drawing each joint
@@ -72,25 +70,34 @@ Behaviour worth knowing:
   The desk is hidden.
   The rig is sized from the product's rest bounds, so it holds still while
   the arm moves. Defined once in `crates/vcad-viewer-wasm/src/studio.rs`.
-- **Then it refines.** The settle is only a bridge: 16 samples at a size
-  that finishes in about 0.6 s, shown from its 5th pass. Then the picture
-  is traced again at the largest size whose pass costs about 200 ms
-  (priced from the settle's own timing; above the canvas's CSS resolution
-  on an M-series Mac), shown from 8 samples (about 1.5 s after letting go)
-  and on to 256. Any change drops straight back to drafting;
-  `stats.refineSize` reports the size.
+- **Motion is rasterized, rest is traced.** While anything changes (a drag,
+  a grab, a joint, the motion loop) each frame is drawn by a raster tier at
+  the canvas's own resolution with 4× MSAA: the same baked triangles, poses
+  and colourway, lit by the studio's own panels (GGX and Lambert, their size
+  widening the highlights), a bounce term fitted to the traced frame's mean
+  luminance, AgX, and a floor shadow made by flattening the product onto
+  the floor from each panel and blurring it into a penumbra, weighted per
+  panel as the tracer's catcher is. About 3 ms a frame at 1920×1600 on an
+  M-series Mac. It has no self-shadowing, inter-reflection, bevel or grain:
+  it is a stand-in that matches the traced frame's silhouette and tone, not
+  a second look. `crates/vcad-viewer-wasm/src/raster.rs`.
+- **At rest the tracer takes over, at full size.** 100 ms after the last
+  change the tracer starts at the canvas's own resolution, in horizontal
+  bands of about 0.4 MP (about 45 ms each, so a drag that starts mid-trace
+  waits for one band, not a frame). The raster frame stays up until the
+  trace has 8 samples (about 2.6 s at 1920×1600), then the trace is shown
+  and refines on to 96. The `settled` event fires on that first traced
+  frame.
 - **The tracer's budget.** On an M-series Mac a pixel-sample costs about
   110 ns whatever the path depth (1 to 6 bounces measured the same), so a
-  960×800 frame of one sample is about 84 ms. Moving frames are therefore
-  traced well under canvas resolution; that is the tracer's ceiling, not a
-  setting.
-- **Moving pictures are fresh.** While things keep moving (a drag, a grab,
-  the motion loop) every frame shown is traced from scratch from 2 samples
-  and denoised on its own: nothing is carried over from the frame before, so
-  nothing trails. Its size is priced from the last settle's cost per
-  pixel-sample, to keep a frame near 26 ms. (The renderer's motion blend,
-  `setMotion`, is still there but the viewer no longer turns it on.)
-- **Every frame is denoised.** Every frame shown goes through an edge-aware
+  960×800 frame of one sample is about 84 ms: too slow for motion at any
+  useful size, which is why motion is rasterized.
+- **Without the raster tier** (`raster: false`, demo: `?noraster`) motion is
+  traced: fresh 2-sample frames, denoised, sized to stay near 26 ms; then a
+  16-sample settle (about 0.6 s, shown from its 5th pass) and a refine at the
+  largest size whose pass costs about 200 ms, shown from 8 samples and on to
+  256 (`stats.refineSize`).
+- **Every traced frame is denoised.** Every traced frame shown goes through an edge-aware
   à-trous filter first (three 5×5 iterations),
   guided by the tracer's primary hits: taps never cross a change of part,
   floor or backdrop, a turned normal or a depth step. Its luminance
@@ -100,9 +107,7 @@ Behaviour worth knowing:
   so settled edges stay anti-aliased; below that edges are mostly noise
   and are filtered within their own surface like the rest, then an
   anti-aliasing pass blends each edge pixel with its 3×3 once the frame is
-  clean. Letting go keeps the moving frame's size, and the settle is shown
-  from its 5th pass (100 ms after the last change), so stopping steps
-  straight to sharper.
+  clean.
 - **Settling drops sparkle.** A settling average drops sparkle as it lands: a sample brighter than 16 times its
   pixel's running mean is scaled down to that (kosm's outlier cap; on the
   stills this removes 70-90 % of the specks for mean ΔE under 0.1).

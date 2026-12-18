@@ -234,6 +234,16 @@ impl Rig {
         self.angles.get(i).copied()
     }
 
+    /// Whether each instance is shown, in instance order.
+    pub fn instance_visibility(&self) -> Vec<bool> {
+        self.instances.iter().map(|i| i.visible).collect()
+    }
+
+    /// The colourway's material offset (see [`Rig::set_material_base`]).
+    pub fn material_base(&self) -> u32 {
+        self.material_base
+    }
+
     /// Show or hide instance `i`.
     pub fn set_visible(&mut self, i: usize, visible: bool) {
         if let Some(inst) = self.instances.get_mut(i) {
