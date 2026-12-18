@@ -15,10 +15,10 @@ const DEG = Math.PI / 180;
 // Samples per pixel a still picture is accumulated to.
 const SETTLE_SAMPLES = 64;
 // How long after the last change (and with the pointer up) settling starts.
-const SETTLE_DELAY_MS = 140;
+const SETTLE_DELAY_MS = 100;
 // Full-resolution passes traced before the first one is shown: the draft
 // stays on screen rather than flashing to a 1-sample image.
-const SETTLE_HIDDEN_PASSES = 12;
+const SETTLE_HIDDEN_PASSES = 4;
 // While the pointer is held still, the draft keeps accumulating up to this.
 const DRAFT_SAMPLES = 12;
 const DRAFT_BURST = 4; // samples in a draft frame when no pointer is down
@@ -1059,7 +1059,9 @@ class Viewer {
       // change made from outside (a tool, a colour, a joint) has no such
       // hurry: a few more go into the first frame it shows.
       const n = moving ? MOVING_SAMPLES : Math.min(DRAFT_BURST, DRAFT_SAMPLES - this.frame);
-      if (this.frame === 0) this._setRenderSize(this._draftSize(n));
+      // Sized for a moving frame whatever this one is, so letting go does not
+      // drop to a smaller picture for the passes before the settle.
+      if (this.frame === 0) this._setRenderSize(this._draftSize(MOVING_SAMPLES));
       this._applyCamera();
       const t0 = performance.now();
       let last;

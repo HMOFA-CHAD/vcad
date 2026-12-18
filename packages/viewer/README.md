@@ -93,7 +93,11 @@ Behaviour worth knowing:
   page colour is exact. `denoise: false` (demo: `?nodenoise`) shows the
   bare average. From 12 samples a pixel on an edge keeps its own average,
   so settled edges stay anti-aliased; below that edges are mostly noise
-  and are filtered within their own surface like the rest.
+  and are filtered within their own surface like the rest, then an
+  anti-aliasing pass blends each edge pixel with its 3×3 once the frame is
+  clean. Letting go keeps the moving frame's size, and the settle is shown
+  from its 5th pass (100 ms after the last change), so stopping steps
+  straight to sharper.
 - **Settling drops sparkle.** A settling average drops sparkle as it lands: a sample brighter than 16 times its
   pixel's running mean is scaled down to that (kosm's outlier cap; on the
   stills this removes 70-90 % of the specks for mean ΔE under 0.1).

@@ -166,7 +166,7 @@ fn surface_of(i: u32) -> u32 {
 // the grain off it; after that it is left alone. A partly covered pixel of a
 // composited (motion) source is averaged as is, a straight one premultiplied.
 fn edge(q: vec2<i32>, c: vec4<f32>, size: vec2<u32>) -> vec4<f32> {
-    if d.step != 1 { return c; }
+    if d.step > 1 { return c; }
     var sum = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var t = 0; t < 9; t++) {
@@ -194,6 +194,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.y * size.x + gid.x;
     let c = textureLoad(src, q, 0);
     let cid = surface_of(i);
+    // Step 0: the anti-aliasing pass after a few-sample frame is filtered.
+    // A pixel whose 3x3 holds another surface or a turned normal is blended
+    // across the edge; the rest pass through.
+    if d.step == 0 {
+        let cn = hits[i].xyz;
+        for (var t = 0; t < 9; t++) {
+            let p = clamp(q + vec2<i32>(t % 3 - 1, t / 3 - 1), vec2<i32>(0), vec2<i32>(size) - 1);
+            let j = u32(p.y) * size.x + u32(p.x);
+            let sj = surface_of(j);
+            if sj != cid || (cid != MISS && dot(hits[j].xyz, cn) < 0.9) {
+                textureStore(out, q, edge(q, c, size));
+                return;
+            }
+        }
+        textureStore(out, q, c);
+        return;
+    }
     if cid == MISS {
         textureStore(out, q, c);
         return;
@@ -459,7 +476,7 @@ pub struct Renderer {
     /// See [`DENOISE_WGSL`]; one uniform per iteration.
     denoise: wgpu::ComputePipeline,
     denoise_layout: wgpu::BindGroupLayout,
-    denoise_params: [wgpu::Buffer; 3],
+    denoise_params: [wgpu::Buffer; 4],
     /// Whether still frames are denoised (`setDenoise`).
     denoise_on: bool,
     taa_layout: wgpu::BindGroupLayout,
@@ -782,7 +799,7 @@ impl Renderer {
             compilation_options: Default::default(),
             cache: None,
         });
-        let denoise_params = [0, 1, 2].map(|_| {
+        let denoise_params = [0, 1, 2, 3].map(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("viewer denoise"),
                 size: 32,
@@ -1386,24 +1403,22 @@ impl Renderer {
             let composited = self.motion as u32;
             // What would be shown -> scratch[0] -> scratch[1] -> scratch[0];
             // the motion history itself is left as it was.
-            let io = [
+            // A few-sample frame, whose edges were filtered within their
+            // surfaces, then gets an anti-aliasing pass -> scratch[1].
+            let keep_edges = (samples >= KEEP_EDGES_FROM) as u32;
+            let mut io = vec![
                 (shown, &target.scratch[0]),
                 (&target.scratch[0], &target.scratch[1]),
                 (&target.scratch[1], &target.scratch[0]),
             ];
+            if keep_edges == 0 {
+                io.push((&target.scratch[0], &target.scratch[1]));
+            }
+            let last = io.len() - 1;
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
             for (it, (src, dst)) in io.iter().enumerate() {
-                let keep_edges = (samples >= KEEP_EDGES_FROM) as u32;
-                let u: [u32; 8] = [
-                    1 << it,
-                    tris,
-                    sigma.to_bits(),
-                    composited,
-                    keep_edges,
-                    0,
-                    0,
-                    0,
-                ];
+                let step = if it == 3 { 0 } else { 1 << it };
+                let u: [u32; 8] = [step, tris, sigma.to_bits(), composited, keep_edges, 0, 0, 0];
                 ctx.queue
                     .write_buffer(&self.denoise_params[it], 0, bytemuck::cast_slice(&u));
                 let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1442,7 +1457,7 @@ impl Renderer {
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
             ctx.queue.submit(Some(encoder.finish()));
-            shown = &target.scratch[0];
+            shown = io[last].1;
         }
         if present {
             self.write_blit_uniform(ctx, self.motion && self.taa_latest.is_some());
