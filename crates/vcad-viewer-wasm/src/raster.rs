@@ -17,6 +17,11 @@
 
 use kosm_render::gpu::{wgpu, GpuAreaLight, GpuMaterial};
 
+/// The slot motion frames are drawn into, at the canvas's size.
+pub const MOTION: usize = 0;
+/// The slot drawn at the trace's size, for [`TRANSFER_WGSL`].
+pub const LIGHT: usize = 1;
+
 /// The most studio lights drawn.
 pub const MAX_LIGHTS: usize = 4;
 const SAMPLES: u32 = 4;
@@ -358,7 +363,8 @@ pub struct Raster {
     tri_count: u32,
     mats: Option<wgpu::Buffer>,
     poses: Option<wgpu::Buffer>,
-    targets: Option<Targets>,
+    /// Per slot: [`MOTION`] at the canvas's size, [`LIGHT`] at the trace's.
+    targets: [Option<Targets>; 2],
 }
 
 impl Raster {
@@ -596,7 +602,7 @@ impl Raster {
             tri_count: 0,
             mats: None,
             poses: None,
-            targets: None,
+            targets: [None, None],
         }
     }
 
@@ -643,9 +649,14 @@ impl Raster {
         self.mats = Some(mats);
     }
 
-    /// The last frame drawn (premultiplied), if any.
-    pub fn last(&self) -> Option<&wgpu::TextureView> {
-        self.targets.as_ref().map(|t| &t.resolve)
+    /// The size of the last frame drawn into `slot`, if any.
+    pub fn size(&self, slot: usize) -> Option<(u32, u32)> {
+        self.targets[slot].as_ref().map(|t| t.size)
+    }
+
+    /// The last frame drawn into `slot` (premultiplied), if any.
+    pub fn last(&self, slot: usize) -> Option<&wgpu::TextureView> {
+        self.targets[slot].as_ref().map(|t| &t.resolve)
     }
 
     /// Overwrite part of the triangle slab: a tool chunk landing.
@@ -655,8 +666,8 @@ impl Raster {
         }
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        if self.targets.as_ref().is_none_or(|t| t.size != size) {
+    fn ensure_targets(&mut self, device: &wgpu::Device, slot: usize, size: (u32, u32)) {
+        if self.targets[slot].as_ref().is_none_or(|t| t.size != size) {
             let tex = |label, format, samples, usage| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
@@ -676,7 +687,7 @@ impl Raster {
                     .create_view(&Default::default())
             };
             let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
-            self.targets = Some(Targets {
+            self.targets[slot] = Some(Targets {
                 size,
                 msaa: tex("viewer raster msaa", COLOR, SAMPLES, attach),
                 depth: tex("viewer raster depth", DEPTH, SAMPLES, attach),
@@ -690,19 +701,20 @@ impl Raster {
         }
     }
 
-    /// Draw a frame at `size` and return the resolved picture
+    /// Draw a frame at `size` into `slot` and return the resolved picture
     /// (premultiplied), or `None` before a scene is set.
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        slot: usize,
         size: (u32, u32),
         frame: &Frame,
     ) -> Option<&wgpu::TextureView> {
         if self.tris.is_none() || self.mats.is_none() {
             return None;
         }
-        self.ensure_targets(device, size);
+        self.ensure_targets(device, slot, size);
         let (tris, mats) = (self.tris.as_ref()?, self.mats.as_ref()?);
         // Poses.
         let rows: Vec<[f32; 4]> = frame
@@ -805,7 +817,7 @@ impl Raster {
             ],
         });
         let count = self.tri_count;
-        let t = self.targets.as_ref()?;
+        let t = self.targets[slot].as_ref()?;
         let mut encoder = device.create_command_encoder(&Default::default());
         let floor_group = if frame.floor.is_some() {
             // The product flattened onto the floor from each light...
@@ -933,5 +945,228 @@ impl Raster {
         }
         queue.submit(Some(encoder.finish()));
         Some(&t.resolve)
+    }
+}
+
+/// The traced light laid onto a sharp raster frame: a trace at a fraction
+/// of the canvas's size converges several times sooner than one at full
+/// size, and what it adds to the raster frame (shadows, bounce, the bevel's
+/// sheen) is mostly smooth. So the difference between the trace and a
+/// raster frame drawn at the trace's own size is upsampled onto the raster
+/// frame at the canvas's size, each of the four nearest trace texels
+/// weighted by how much its raster texel looks like the sharp raster pixel,
+/// which keeps one part's light off its neighbour across an edge.
+pub const TRANSFER_WGSL: &str = r#"
+@group(0) @binding(0) var traced: texture_2d<f32>;
+@group(0) @binding(1) var low: texture_2d<f32>;
+@group(0) @binding(2) var full: texture_2d<f32>;
+// x how much of the difference to add (the trace's share), y the guide's
+// tolerance.
+@group(0) @binding(3) var<uniform> t: vec4<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let r = textureLoad(full, p, 0);
+    let fsz = vec2<f32>(textureDimensions(full));
+    let lsz = vec2<i32>(textureDimensions(low));
+    let x = pos.xy * vec2<f32>(lsz) / fsz - 0.5;
+    let i0 = vec2<i32>(floor(x));
+    let f = fract(x);
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var j = 0; j < 4; j++) {
+        let o = vec2<i32>(j % 2, j / 2);
+        let q = clamp(i0 + o, vec2<i32>(0), lsz - 1);
+        let tr = textureLoad(traced, q, 0);
+        let tp = vec4<f32>(tr.rgb * tr.a, tr.a);
+        let l = textureLoad(low, q, 0);
+        let bw = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let d = r - l;
+        let w = bw * (exp(-dot(d, d) / (t.y * t.y)) + 1e-4);
+        acc += w * (tp - l);
+        wsum += w;
+    }
+    let lit = clamp(r + acc / max(wsum, 1e-8), vec4<f32>(0.0), vec4<f32>(1.0));
+    let o = mix(r, lit, t.x);
+    return vec4<f32>(min(o.rgb, vec3<f32>(o.a)), o.a);
+}
+"#;
+
+const UNDER: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// The pass [`TRANSFER_WGSL`] runs in, and the picture it leaves.
+pub struct Transfer {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    out: Option<((u32, u32), wgpu::TextureView)>,
+}
+
+impl Transfer {
+    /// Build the pipeline.
+    pub fn new(device: &wgpu::Device) -> Self {
+        let tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewer transfer"),
+            entries: &[
+                tex(0),
+                tex(1),
+                tex(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewer transfer"),
+            source: wgpu::ShaderSource::Wgsl(TRANSFER_WGSL.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("viewer transfer"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("viewer transfer"),
+                    bind_group_layouts: &[Some(&layout)],
+                    ..Default::default()
+                }),
+            ),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(UNDER.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewer transfer"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Transfer {
+            pipeline,
+            layout,
+            params,
+            out: None,
+        }
+    }
+
+    /// The last picture made (premultiplied), if any.
+    pub fn last(&self) -> Option<&wgpu::TextureView> {
+        self.out.as_ref().map(|(_, v)| v)
+    }
+
+    /// Lay `traced` (straight alpha, the trace's size) onto `full` (the
+    /// raster frame at `size`, premultiplied) through `low` (a raster frame
+    /// at the trace's size), adding `share` of the difference.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        traced: &wgpu::TextureView,
+        low: &wgpu::TextureView,
+        full: &wgpu::TextureView,
+        size: (u32, u32),
+        share: f32,
+        tolerance: f32,
+    ) -> &wgpu::TextureView {
+        if self.out.as_ref().is_none_or(|(s, _)| *s != size) {
+            let view = device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("viewer transfer"),
+                    size: wgpu::Extent3d {
+                        width: size.0,
+                        height: size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: UNDER,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
+            self.out = Some((size, view));
+        }
+        queue.write_buffer(
+            &self.params,
+            0,
+            bytemuck::cast_slice(&[share, tolerance, 0.0, 0.0]),
+        );
+        let entry = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewer transfer"),
+            layout: &self.layout,
+            entries: &[
+                entry(0, traced),
+                entry(1, low),
+                entry(2, full),
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.params.as_entire_binding(),
+                },
+            ],
+        });
+        let out = &self.out.as_ref().expect("just made").1;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewer transfer"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+        out
     }
 }

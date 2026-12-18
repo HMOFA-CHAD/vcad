@@ -81,15 +81,24 @@ Behaviour worth knowing:
   M-series Mac. It has no self-shadowing, inter-reflection, bevel or grain:
   it is a stand-in that matches the traced frame's silhouette and tone, not
   a second look. `crates/vcad-viewer-wasm/src/raster.rs`.
-- **At rest the tracer takes over, at full size.** 100 ms after the last
-  change the tracer starts at the canvas's own resolution, in horizontal
-  bands of about 0.4 MP (about 45 ms each, so a drag that starts mid-trace
-  waits for one band, not a frame). Every whole traced frame is shown
-  (about every 0.38 s at 1920×1600), laid over the raster frame it replaces
-  by (samples / 12)^1.5, so the picture slides from raster to trace as
-  samples land: no step between shown frames moves more than about 0.5 % of
-  the pixels visibly (the cut it replaces moved 18 %). From 12 samples it
-  is the trace alone, and `settled` fires; it refines on to 96.
+- **At rest the light comes first.** 100 ms after the last change the
+  tracer starts at half the canvas's size (a quarter of the cost a
+  sample), and each band it finishes is shown as light laid onto the sharp
+  raster frame: the difference between the trace and a raster frame drawn
+  at the trace's size is upsampled onto the full-size raster frame, each
+  trace texel weighted by how much its raster texel looks like the sharp
+  pixel, so light does not bleed across an edge (`TRANSFER_WGSL` in
+  `raster.rs`). Its share rises to all of it by 4 samples and it is traced
+  on to 16. Measured on the Pro (light theme, 1920×1600) against the
+  converged picture: the raster frame is off by a visible amount at 14 % of
+  pixels, the lit frame at 3.9 % after 0.5 s, 2.6 % after 1 s, 1.6 % after
+  1.8 s.
+- **Then the full-size trace refines it.** At the canvas's own resolution,
+  in horizontal bands of about 0.4 MP (about 45 ms each, so a drag that
+  starts mid-trace waits for one band, not a frame). Every band is shown as
+  it lands, laid over the lit frame by (samples / 12)^1.5, so the picture
+  slides on rather than stepping. From 12 samples it is the trace alone
+  and `settled` fires; it refines on to 96.
 - **The tracer's budget.** On an M-series Mac a pixel-sample costs about
   110 ns whatever the path depth (1 to 6 bounces measured the same), so a
   960×800 frame of one sample is about 84 ms: too slow for motion at any

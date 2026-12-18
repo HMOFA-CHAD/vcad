@@ -315,6 +315,9 @@ const RASTER_BOUNCE: f32 = 0.09;
 /// The raster tier's floor-shadow blur, fitted to the traced shadow's
 /// spread (the Pro, light theme).
 const RASTER_SOFTNESS: f32 = 0.35;
+/// How unlike the sharp raster pixel (premultiplied display RGBA distance) a
+/// reduced trace's raster texel may be and still lend it its light.
+const TRANSFER_TOLERANCE: f32 = 0.15;
 
 /// The samples a motion-blended frame is treated as holding, for the
 /// denoise's tolerance: the blend keeps about 1/0.15 frames.
@@ -431,6 +434,74 @@ const TAA_PARAM_BYTES: u64 = 176;
 
 /// A camera as the blend reprojects through it: position, forward (`.w` the
 /// half-angle tangent), right (`.w` the aspect), up; kosm's derived basis.
+/// What a raster frame is drawn from, gathered from the renderer's state.
+struct RasterParts {
+    rows: Vec<([[f32; 4]; 3], bool)>,
+    lights: Vec<kosm_render::gpu::GpuAreaLight>,
+    fill: [f32; 3],
+    floor: Option<(f32, f32)>,
+}
+
+impl RasterParts {
+    fn of(
+        rig: &Rig,
+        studio: Option<Studio>,
+        eye: [f32; 3],
+        scene_lights: &[kosm_render::gpu::GpuAreaLight],
+    ) -> Self {
+        let rows = rig
+            .instance_poses()
+            .iter()
+            .zip(rig.instance_visibility())
+            .map(|(p, shown)| {
+                let row = |k: usize| {
+                    [
+                        p.r[k][0] as f32,
+                        p.r[k][1] as f32,
+                        p.r[k][2] as f32,
+                        p.t[k] as f32,
+                    ]
+                };
+                ([row(0), row(1), row(2)], shown)
+            })
+            .collect();
+        let (lights, fill, floor) = match studio {
+            Some(st) => {
+                let az = (eye[1] - st.center[1]).atan2(eye[0] - st.center[0]);
+                (st.lights(az), st.theme.fill(), Some(st.shadow_fade()))
+            }
+            None => (scene_lights.to_vec(), [0.2; 3], None),
+        };
+        RasterParts {
+            rows,
+            lights,
+            fill,
+            floor,
+        }
+    }
+
+    fn frame(
+        &self,
+        eye: [f32; 3],
+        look_at: [f32; 3],
+        fov: f32,
+        material_base: u32,
+    ) -> crate::raster::Frame<'_> {
+        crate::raster::Frame {
+            eye,
+            look_at,
+            fov,
+            poses: &self.rows,
+            material_base,
+            lights: &self.lights,
+            fill: self.fill,
+            bounce: RASTER_BOUNCE,
+            floor: self.floor,
+            softness: RASTER_SOFTNESS,
+        }
+    }
+}
+
 fn taa_camera(eye: [f32; 3], look_at: [f32; 3], fov: f32, aspect: f32) -> [f32; 16] {
     let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let cross = |a: [f32; 3], b: [f32; 3]| {
@@ -507,6 +578,13 @@ pub struct Renderer {
     tile: Option<[u32; 4]>,
     /// How much of a shown trace covers the last raster frame (`setTraceMix`).
     trace_mix: f32,
+    /// Lays a reduced-size trace's light onto the sharp raster frame.
+    transfer: crate::raster::Transfer,
+    /// Whether shown traces go through `transfer` (`setLightTransfer`).
+    light_transfer: bool,
+    /// Whether `transfer`'s picture, not the raster frame, is what a young
+    /// trace is laid over: the light came first, the full trace refines it.
+    under_lit: bool,
     taa_layout: wgpu::BindGroupLayout,
     taa_params: wgpu::Buffer,
     /// Which history frame holds the latest blend; `None` when there is no
@@ -883,6 +961,9 @@ impl Renderer {
             raster_lights: Vec::new(),
             tile: None,
             trace_mix: 1.0,
+            transfer: crate::raster::Transfer::new(device),
+            light_transfer: false,
+            under_lit: false,
             taa_layout,
             taa_params,
             blit_bg,
@@ -1222,10 +1303,21 @@ impl Renderer {
     }
 
     /// `mode`: 0 straight, 1 composited over the page, 2 premultiplied.
+    /// What a young trace is laid over: the lit raster frame once there is
+    /// one for this view, else the raster frame.
+    fn under_view(&self) -> Option<&wgpu::TextureView> {
+        if self.under_lit {
+            return self.transfer.last();
+        }
+        self.raster
+            .as_ref()
+            .and_then(|r| r.last(crate::raster::MOTION))
+    }
+
     /// `under`: how much of the source to show over the last raster frame.
     fn write_blit_mode(&self, ctx: &GpuContext, mode: f32, under: f32) {
         let extended = self.format == wgpu::TextureFormat::Rgba16Float;
-        let under = if self.raster.as_ref().and_then(|r| r.last()).is_some() {
+        let under = if self.under_view().is_some() {
             under
         } else {
             1.0
@@ -1560,10 +1652,50 @@ impl Renderer {
             ctx.queue.submit(Some(encoder.finish()));
             shown = io[last].1;
         }
-        if present {
+        // A reduced-size trace is shown as light on the sharp raster frame.
+        let mut lit = false;
+        if present && self.light_transfer {
+            if let Some(r) = self.raster.as_mut() {
+                if let Some(full_size) = r.size(crate::raster::MOTION) {
+                    let parts =
+                        RasterParts::of(&self.rig, self.studio, self.eye, &self.raster_lights);
+                    let frame =
+                        parts.frame(self.eye, self.look_at, self.fov, self.rig.material_base());
+                    r.draw(
+                        &ctx.device,
+                        &ctx.queue,
+                        crate::raster::LIGHT,
+                        target.size,
+                        &frame,
+                    );
+                    if let (Some(low), Some(full)) =
+                        (r.last(crate::raster::LIGHT), r.last(crate::raster::MOTION))
+                    {
+                        self.transfer.run(
+                            &ctx.device,
+                            &ctx.queue,
+                            shown,
+                            low,
+                            full,
+                            full_size,
+                            self.trace_mix,
+                            TRANSFER_TOLERANCE,
+                        );
+                        self.under_lit = true;
+                        lit = true;
+                    }
+                }
+            }
+        }
+        if lit {
+            self.write_blit_mode(ctx, 2.0, 1.0);
+            if let Some(view) = self.transfer.last() {
+                self.blit_to_canvas(ctx, view);
+            }
+        } else if present {
             self.write_blit_uniform(ctx, self.motion && self.taa_latest.is_some());
         }
-        if present {
+        if present && !lit {
             self.blit_to_canvas(ctx, shown);
         }
         let queue = ctx.queue.clone();
@@ -1626,7 +1758,7 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 3,
                             resource: wgpu::BindingResource::TextureView(
-                                self.raster.as_ref().and_then(|r| r.last()).unwrap_or(shown),
+                                self.under_view().unwrap_or(shown),
                             ),
                         },
                     ],
@@ -1649,6 +1781,15 @@ impl Renderer {
         self.tile = (w > 0 && h > 0).then_some([x, y, w, h]);
     }
 
+    /// Show each trace from now on as light laid onto the last raster frame
+    /// (see [`crate::raster::TRANSFER_WGSL`]) rather than as itself: for a
+    /// trace at a fraction of the canvas's size, which converges sooner.
+    /// `setTraceMix` is then how much of its light is added.
+    #[wasm_bindgen(js_name = setLightTransfer)]
+    pub fn set_light_transfer(&mut self, on: bool) {
+        self.light_transfer = on;
+    }
+
     /// How much of each traced frame shown from now on covers the last
     /// raster frame, 0 to 1 (1, the default: the trace alone). A young
     /// trace is laid over the raster frame it replaces, and takes over as
@@ -1664,46 +1805,14 @@ impl Renderer {
     #[wasm_bindgen(js_name = renderRaster)]
     pub fn render_raster(&mut self, width: u32, height: u32) -> Result<js_sys::Promise, JsValue> {
         let ctx = GpuContext::require().map_err(js_err)?;
-        let rows: Vec<([[f32; 4]; 3], bool)> = self
-            .rig
-            .instance_poses()
-            .iter()
-            .zip(self.rig.instance_visibility())
-            .map(|(p, shown)| {
-                let row = |k: usize| {
-                    [
-                        p.r[k][0] as f32,
-                        p.r[k][1] as f32,
-                        p.r[k][2] as f32,
-                        p.t[k] as f32,
-                    ]
-                };
-                ([row(0), row(1), row(2)], shown)
-            })
-            .collect();
-        let (lights, fill, floor) = match self.studio {
-            Some(st) => {
-                let az = (self.eye[1] - st.center[1]).atan2(self.eye[0] - st.center[0]);
-                (st.lights(az), st.theme.fill(), Some(st.shadow_fade()))
-            }
-            None => (self.raster_lights.clone(), [0.2; 3], None),
-        };
-        let frame = crate::raster::Frame {
-            eye: self.eye,
-            look_at: self.look_at,
-            fov: self.fov,
-            poses: &rows,
-            material_base: self.rig.material_base(),
-            lights: &lights,
-            fill,
-            bounce: RASTER_BOUNCE,
-            floor,
-            softness: RASTER_SOFTNESS,
-        };
+        let parts = RasterParts::of(&self.rig, self.studio, self.eye, &self.raster_lights);
+        let frame = parts.frame(self.eye, self.look_at, self.fov, self.rig.material_base());
+        self.under_lit = false;
         let size = (width.max(1), height.max(1));
         let mut raster = self.raster.take();
         if let Some(r) = raster.as_mut() {
-            if let Some(view) = r.draw(&ctx.device, &ctx.queue, size, &frame) {
+            if let Some(view) = r.draw(&ctx.device, &ctx.queue, crate::raster::MOTION, size, &frame)
+            {
                 self.write_blit_mode(ctx, 2.0, 1.0);
                 self.blit_to_canvas(ctx, view);
             }

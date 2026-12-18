@@ -53,6 +53,13 @@ const REFINE_SHOWN_FROM = 8;
 // by (samples / REST_TAKEOVER)^1.5, so the picture slides from one to the
 // other as samples land instead of cutting; it stops at REST_SAMPLES.
 const TILE_PIXELS = 400_000;
+// Before that, the light: a trace at 1/LIGHT_SCALE of the canvas's size
+// (LIGHT_SCALE² times cheaper a sample) shown as light laid onto the sharp
+// raster frame, its share rising to all of it by LIGHT_TAKEOVER samples and
+// traced on to LIGHT_SAMPLES; then the full-size trace refines it.
+const LIGHT_SCALE = 2;
+const LIGHT_TAKEOVER = 4;
+const LIGHT_SAMPLES = 16;
 const REST_TAKEOVER = 12;
 const REST_SAMPLES = 96;
 const ORBIT_DEG_PER_PX = 0.35;
@@ -1054,9 +1061,10 @@ class Viewer {
     if (this.canvas.clientWidth === 0 || this.canvas.clientHeight === 0) return false;
     if (this.changed) {
       this.changed = false;
-      if (this.phase === 'rest') {
+      if (this.phase === 'rest' || this.phase === 'light') {
         this.renderer.setTile(0, 0, 0, 0);
         this.renderer.setTraceMix(1);
+        this.renderer.setLightTransfer(false);
       }
       this.phase = 'draft';
       this.frame = 0;
@@ -1064,12 +1072,39 @@ class Viewer {
     const still = !this.pointer && !this.hand && performance.now() - this.lastChange >= SETTLE_DELAY_MS;
     // (A settle needs a measured draft pass to size itself: the first few after start-up are waited for.)
     if (this.phase === 'draft' && still && this.frame > 0 && this.raster) {
-      this.phase = 'rest';
+      this.phase = 'light';
       this.frame = 0;
       this.band = 0;
       this.restShown = false;
       this.settleStart = performance.now();
       if (this.motion) this.renderer.setMotion((this.motion = false));
+      const [cw, ch] = [this.canvas.width, this.canvas.height];
+      this._setRenderSize([Math.max(1, Math.round(cw / LIGHT_SCALE)), Math.max(1, Math.round(ch / LIGHT_SCALE))]);
+      this.renderer.setLightTransfer(true);
+    }
+
+    if (this.phase === 'light') {
+      const [w, h] = this.renderSize;
+      const bands = Math.max(1, Math.ceil((w * h) / TILE_PIXELS));
+      const bh = Math.ceil(h / bands);
+      this._applyCamera();
+      while (this.frame < LIGHT_SAMPLES || this.band > 0) {
+        if (this.band === 0) this.frame++;
+        const y = this.band * bh;
+        const last = this.band === bands - 1;
+        const done = this.frame - 1 + (this.band + 1) / bands;
+        this.renderer.setTraceMix(Math.min(1, (done / LIGHT_TAKEOVER) ** 1.5));
+        this.renderer.setTile(0, y, w, Math.min(bh, h - y));
+        await this.renderer.render(this.frame, true);
+        if (this.dead) return false;
+        this.band = last ? 0 : this.band + 1;
+        if (this.changed || this.pointer) return true;
+      }
+      this.stats.lightMs = performance.now() - this.settleStart;
+      this.renderer.setLightTransfer(false);
+      this.phase = 'rest';
+      this.frame = 0;
+      this.band = 0;
       this._setRenderSize([this.canvas.width, this.canvas.height]);
     } else if (this.phase === 'draft' && still && this.frame > 0 && (this.msPerPixel || this.frame >= 3)) {
       this.phase = 'settle';
@@ -1086,14 +1121,18 @@ class Viewer {
         if (this.band === 0) this.frame++;
         const y = this.band * bh;
         const last = this.band === bands - 1;
-        const show = last;
-        const mix = Math.min(1, (this.frame / REST_TAKEOVER) ** 1.5);
-        if (show) this.renderer.setTraceMix(mix);
+        // Every band is shown as it lands, so the light fills in at the
+        // band rate rather than a frame at a time. The bands above this one
+        // hold a sample more than those below: the share goes by the mean.
+        const show = true;
+        const done = this.frame - 1 + (this.band + 1) / bands;
+        const mix = Math.min(1, (done / REST_TAKEOVER) ** 1.5);
+        this.renderer.setTraceMix(mix);
         this.renderer.setTile(0, y, w, Math.min(bh, h - y));
         await this.renderer.render(this.frame, show);
         if (this.dead) return false;
         this.band = last ? 0 : this.band + 1;
-        if (show && mix >= 1 && !this.restShown) {
+        if (last && mix >= 1 && !this.restShown) {
           this.restShown = true;
           this.stats.settleMs = performance.now() - this.settleStart;
           this.stats.settleSize = [w, h];
