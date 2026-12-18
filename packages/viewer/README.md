@@ -88,25 +88,28 @@ Behaviour worth knowing:
   at the trace's size is upsampled onto the full-size raster frame, each
   trace texel weighted by how much its raster texel looks like the sharp
   pixel, so light does not bleed across an edge (`TRANSFER_WGSL` in
-  `raster.rs`). A few-sample trace reads darker than it settles (its first
-  sample at about half brightness, the next few several levels under;
-  measured, not yet traced to its cause inside kosm), so
-  the light's share starts after the first sample and rises to all of it
-  only by 12, by when it is within a few levels; it is traced on to 16.
-  Taking over sooner showed as shading that dipped and came back. Measured
-  on the Pro (1920×1600) as 16 px blocks against the picture 12 full-size
-  samples in: the worst dip below both the raster frame and that picture is
-  5 levels in 255 (20 when the light took over at 4 samples), 3 blocks in
-  750 dip more than 4, the light shows from 0.2 s and every block is within
-  4 levels by 1.2 s. A third of the canvas's size converges sooner but
-  leaves stair-stepped seams at 1:1.
+  `raster.rs`). Its share starts after the first sample and is all of it
+  by 4, and it is traced on to 8. Measured on the Pro (1920×1600) as 16 px
+  blocks against the picture 13 full-size samples in: the light shows from
+  0.2 s, 98 % of blocks are within 4 levels (in 255) of that picture by
+  0.43 s, all of them by 0.75 s in the light studio and 1.9 s in the dark,
+  and the worst dip below both the raster frame and the end is 4 levels.
+- **Few samples, unbiased.** Two things made a few-sample trace read dark,
+  and so made the shading dip and come back as the light took over. Still
+  frames now draw white noise: kosm's blue-noise pattern scrambles its
+  Sobol points alike for every pixel, so at a few samples neighbouring
+  pixels share their error and an area read about 10 % dark until some ten
+  samples in (three with white noise). And the denoiser filters in linear
+  light: it decodes the tracer's tone-mapped picture (kosm's AgX inverted),
+  filters, and encodes again, because an average taken after the concave
+  tone curve reads darker than the light it averages, most at one sample.
 - **Then the full-size trace refines it.** At the canvas's own resolution,
   in horizontal bands of about 0.4 MP (about 45 ms each, so a drag that
   starts mid-trace waits for one band, not a frame). Every band from the
   second sample on is shown as it lands, laid over the lit frame by
-  ((samples − 1) / 11)^1.5, so the picture slides on rather than stepping.
-  From 12 samples it is the trace alone and `settled` fires; it refines on
-  to 96.
+  ((samples − 1) / 5)^1.5, so the picture slides on rather than stepping.
+  From 6 samples it is the trace alone and `settled` fires, about 3 s after
+  the last change; it refines on to 96.
 - **The tracer's budget.** On an M-series Mac a pixel-sample costs about
   110 ns whatever the path depth (1 to 6 bounces measured the same), so a
   960×800 frame of one sample is about 84 ms: too slow for motion at any
@@ -117,7 +120,7 @@ Behaviour worth knowing:
   largest size whose pass costs about 200 ms, shown from 8 samples and on to
   256 (`stats.refineSize`).
 - **Every traced frame is denoised.** Every traced frame shown goes through an edge-aware
-  à-trous filter first (three 5×5 iterations),
+  à-trous filter first (three 5×5 iterations, in linear light),
   guided by the tracer's primary hits: taps never cross a change of part,
   floor or backdrop, a turned normal or a depth step. Its luminance
   tolerance shrinks as 1/√samples. Backdrop pixels pass through, so the

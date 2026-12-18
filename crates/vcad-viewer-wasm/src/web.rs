@@ -141,7 +141,12 @@ const DENOISE_WGSL: &str = r#"
 // keep: how much edge pixels keep their own average (see below), 0 to 1:
 // none for a frame of a few samples, whose edges are mostly noise, rising
 // with the samples so the picture never steps from one to the other.
-struct D { step: i32, tris: u32, sigma_l: f32, composited: u32, keep: f32, p0: u32, p1: u32, p2: u32 }
+// flags: 1 this pass only decodes the tracer's picture to linear light
+// (see `decode`), 2 it encodes what it writes back (see `encode`), 4 the
+// passes run in linear light. A still frame is filtered in linear light: the
+// tone curve is concave, so an average taken after it reads darker than the
+// light it averages, the more so the fewer samples a pixel holds.
+struct D { step: i32, tris: u32, sigma_l: f32, composited: u32, keep: f32, flags: u32, p1: u32, p2: u32 }
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> d: D;
@@ -186,7 +191,66 @@ fn edge(q: vec2<i32>, c: vec4<f32>, size: vec2<u32>) -> vec4<f32> {
     if d.composited != 0u { return m; }
     return vec4<f32>(select(c.rgb, m.rgb / max(m.a, 1e-6), m.a > 1e-4), m.a);
 }
-fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
+// kosm's AgX, as its tracer writes it (the curve's 2.2 and the encoding's
+// 1/2.2 cancel): display = clamp(OUTSET * curve(v)), v the log exposure of
+// INSET * light. `decode` inverts it, `encode` applies it.
+const AGX_MIN: f32 = -12.47393;
+const AGX_MAX: f32 = 4.026069;
+fn agx_curve(v: vec3<f32>) -> vec3<f32> {
+    let v2 = v * v;
+    let v4 = v2 * v2;
+    return 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+}
+fn agx_inset() -> mat3x3<f32> {
+    return mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
+    );
+}
+fn agx_outset() -> mat3x3<f32> {
+    return mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
+    );
+}
+fn inverse3(m: mat3x3<f32>) -> mat3x3<f32> {
+    let r0 = cross(m[1], m[2]);
+    let r1 = cross(m[2], m[0]);
+    let r2 = cross(m[0], m[1]);
+    return transpose(mat3x3<f32>(r0, r1, r2)) * (1.0 / dot(m[0], r0));
+}
+fn encode(x: vec3<f32>) -> vec3<f32> {
+    var v = agx_inset() * max(x, vec3<f32>(1e-10));
+    v = (clamp(log2(v), vec3<f32>(AGX_MIN), vec3<f32>(AGX_MAX)) - AGX_MIN) / (AGX_MAX - AGX_MIN);
+    return clamp(agx_outset() * agx_curve(v), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn decode(c: vec3<f32>) -> vec3<f32> {
+    let want = inverse3(agx_outset()) * c;
+    // The curve rises monotonically over [0, 1]: bisect each channel.
+    var lo = vec3<f32>(0.0);
+    var hi = vec3<f32>(1.0);
+    for (var k = 0; k < 18; k++) {
+        let mid = 0.5 * (lo + hi);
+        let below = agx_curve(mid) < want;
+        lo = select(lo, mid, below);
+        hi = select(mid, hi, below);
+    }
+    let v = 0.5 * (lo + hi);
+    return max(inverse3(agx_inset()) * exp2(v * (AGX_MAX - AGX_MIN) + AGX_MIN), vec3<f32>(0.0));
+}
+fn put(q: vec2<i32>, c: vec4<f32>) {
+    var o = c;
+    if (d.flags & 2u) != 0u { o = vec4<f32>(encode(c.rgb), c.a); }
+    textureStore(out, q, o);
+}
+// The luminance taps are judged on: display-like in either space.
+fn luma(c: vec3<f32>) -> f32 {
+    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if (d.flags & 4u) != 0u { return pow(max(l, 0.0), 1.0 / 2.2); }
+    return l;
+}
 // `a` toward `b` by `w`, premultiplied unless the source is composited.
 fn blend(a: vec4<f32>, b: vec4<f32>, w: f32) -> vec4<f32> {
     if d.composited != 0u { return mix(a, b, w); }
@@ -200,6 +264,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q = vec2<i32>(gid.xy);
     let i = gid.y * size.x + gid.x;
     let c = textureLoad(src, q, 0);
+    if (d.flags & 1u) != 0u {
+        textureStore(out, q, vec4<f32>(decode(c.rgb), c.a));
+        return;
+    }
     let cid = surface_of(i);
     // Step 0: the anti-aliasing pass after a few-sample frame is filtered.
     // A pixel whose 3x3 holds another surface or a turned normal is blended
@@ -211,15 +279,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let j = u32(p.y) * size.x + u32(p.x);
             let sj = surface_of(j);
             if sj != cid || (cid != MISS && dot(hits[j].xyz, cn) < 0.9) {
-                textureStore(out, q, blend(edge(q, c, size), c, d.keep));
+                put(q, blend(edge(q, c, size), c, d.keep));
                 return;
             }
         }
-        textureStore(out, q, c);
+        put(q, c);
         return;
     }
     if cid == MISS {
-        textureStore(out, q, c);
+        put(q, c);
         return;
     }
     // A silhouette pixel's class is one jittered ray's: the part's edge is
@@ -239,7 +307,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var kept = c;
     if on_edge && !sil { kept = edge(q, c, size); }
     if on_edge && d.keep >= 0.999 {
-        textureStore(out, q, kept);
+        put(q, kept);
         return;
     }
     var k = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
@@ -293,7 +361,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if on_edge { f = blend(f, kept, d.keep); }
-    textureStore(out, q, f);
+    put(q, f);
 }
 "#;
 
@@ -567,7 +635,7 @@ pub struct Renderer {
     /// See [`DENOISE_WGSL`]; one uniform per iteration.
     denoise: wgpu::ComputePipeline,
     denoise_layout: wgpu::BindGroupLayout,
-    denoise_params: [wgpu::Buffer; 4],
+    denoise_params: [wgpu::Buffer; 5],
     /// Whether still frames are denoised (`setDenoise`).
     denoise_on: bool,
     /// The raster tier (see [`crate::raster`]); taken out while it draws.
@@ -930,7 +998,7 @@ impl Renderer {
             compilation_options: Default::default(),
             cache: None,
         });
-        let denoise_params = [0, 1, 2, 3].map(|_| {
+        let denoise_params = [0, 1, 2, 3, 4].map(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("viewer denoise"),
                 size: 32,
@@ -1409,6 +1477,16 @@ impl Renderer {
             state.set_write_hits(true);
         }
         state.enable_edges = 0;
+        // Still frames draw white noise. kosm's blue-noise pattern scrambles
+        // its Sobol points the same way for every pixel and shifts them per
+        // pixel by a two-channel mask, so at a few samples neighbouring
+        // pixels share their error and it does not average out: measured on
+        // the Pro, an area read about 10 % dark until some ten samples in,
+        // against three with white noise. The motion blend keeps it, for its
+        // even one-sample grain.
+        if !self.motion {
+            state.set_sample_pattern(kosm_render::sampler::SamplePattern::White);
+        }
         state.stylize = 0;
         state.theme = self.look.theme;
         state.background_mode = self.look.background;
@@ -1590,25 +1668,41 @@ impl Renderer {
             // surfaces, then gets an anti-aliasing pass -> scratch[1].
             let keep =
                 ((samples - KEEP_EDGES_FROM) / (KEEP_EDGES_BY - KEEP_EDGES_FROM)).clamp(0.0, 1.0);
-            let mut io = vec![
-                (shown, &target.scratch[0]),
-                (&target.scratch[0], &target.scratch[1]),
-                (&target.scratch[1], &target.scratch[0]),
-            ];
+            // A still frame is first decoded to linear light, filtered there
+            // and encoded again by the last pass; the motion blend, already
+            // laid over the page, is filtered as it is.
+            let linear = composited == 0;
+            let mut io: Vec<(&wgpu::TextureView, &wgpu::TextureView, i32, u32)> = Vec::new();
+            let mut from = shown;
+            let mut k = 0;
+            if linear {
+                io.push((from, &target.scratch[0], 1, 1));
+                from = &target.scratch[0];
+                k = 1;
+            }
+            let mut steps = vec![1, 2, 4];
             if keep < 1.0 {
-                io.push((&target.scratch[0], &target.scratch[1]));
+                steps.push(0);
+            }
+            for step in steps {
+                let to = &target.scratch[k];
+                io.push((from, to, step, if linear { 4 } else { 0 }));
+                from = to;
+                k = 1 - k;
             }
             let last = io.len() - 1;
+            if linear {
+                io[last].3 |= 2;
+            }
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            for (it, (src, dst)) in io.iter().enumerate() {
-                let step = if it == 3 { 0 } else { 1 << it };
+            for (it, &(src, dst, step, flags)) in io.iter().enumerate() {
                 let u: [u32; 8] = [
-                    step,
+                    step as u32,
                     tris,
                     sigma.to_bits(),
                     composited,
                     keep.to_bits(),
-                    0,
+                    flags,
                     0,
                     0,
                 ];

@@ -56,14 +56,13 @@ const TILE_PIXELS = 400_000;
 // Before that, the light: a trace at 1/LIGHT_SCALE of the canvas's size
 // (LIGHT_SCALE² times cheaper a sample) shown as light laid onto the sharp
 // raster frame, traced on to LIGHT_SAMPLES; then the full-size trace refines
-// it. A few-sample trace reads darker than it settles (measured, its cause
-// inside the tracer not yet pinned down), so its share starts after the first sample and rises to
-// all of it only by LIGHT_TAKEOVER samples, when it is within a few levels
-// of the end: a faster takeover shows the shading dip and come back.
+// it. Its share starts after the first sample, which reads dark however it
+// is filtered, and rises to all of it by LIGHT_TAKEOVER samples, by when it
+// is within a level or two of where it settles.
 const LIGHT_SCALE = 2;
-const LIGHT_TAKEOVER = 12;
-const LIGHT_SAMPLES = 16;
-const REST_TAKEOVER = 12;
+const LIGHT_TAKEOVER = 4;
+const LIGHT_SAMPLES = 8;
+const REST_TAKEOVER = 6;
 const REST_SAMPLES = 96;
 const ORBIT_DEG_PER_PX = 0.35;
 
