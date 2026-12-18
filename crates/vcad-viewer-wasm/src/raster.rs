@@ -643,6 +643,11 @@ impl Raster {
         self.mats = Some(mats);
     }
 
+    /// The last frame drawn (premultiplied), if any.
+    pub fn last(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.resolve)
+    }
+
     /// Overwrite part of the triangle slab: a tool chunk landing.
     pub fn write_triangles(&self, queue: &wgpu::Queue, offset: u64, bytes: &[u8]) {
         if let Some(t) = &self.tris {

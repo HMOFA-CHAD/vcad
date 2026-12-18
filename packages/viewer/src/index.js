@@ -49,9 +49,11 @@ const REFINE_SHOWN_FROM = 8;
 // With the raster tier drawing motion, the tracer works only at rest, at
 // the canvas's own size, in bands of about this many pixels: a band is a
 // short pass, so a drag that starts mid-frame waits for one band, not a
-// frame. It is shown from REFINE_SHOWN_FROM samples, until then the raster
-// frame stays up, and stops at REST_SAMPLES.
+// frame. Every whole frame is shown, laid over the raster frame it replaces
+// by (samples / REST_TAKEOVER)^1.5, so the picture slides from one to the
+// other as samples land instead of cutting; it stops at REST_SAMPLES.
 const TILE_PIXELS = 400_000;
+const REST_TAKEOVER = 12;
 const REST_SAMPLES = 96;
 const ORBIT_DEG_PER_PX = 0.35;
 
@@ -1052,7 +1054,10 @@ class Viewer {
     if (this.canvas.clientWidth === 0 || this.canvas.clientHeight === 0) return false;
     if (this.changed) {
       this.changed = false;
-      if (this.phase === 'rest') this.renderer.setTile(0, 0, 0, 0);
+      if (this.phase === 'rest') {
+        this.renderer.setTile(0, 0, 0, 0);
+        this.renderer.setTraceMix(1);
+      }
       this.phase = 'draft';
       this.frame = 0;
     }
@@ -1081,12 +1086,14 @@ class Viewer {
         if (this.band === 0) this.frame++;
         const y = this.band * bh;
         const last = this.band === bands - 1;
-        const show = last && this.frame >= REFINE_SHOWN_FROM;
+        const show = last;
+        const mix = Math.min(1, (this.frame / REST_TAKEOVER) ** 1.5);
+        if (show) this.renderer.setTraceMix(mix);
         this.renderer.setTile(0, y, w, Math.min(bh, h - y));
         await this.renderer.render(this.frame, show);
         if (this.dead) return false;
         this.band = last ? 0 : this.band + 1;
-        if (show && !this.restShown) {
+        if (show && mix >= 1 && !this.restShown) {
           this.restShown = true;
           this.stats.settleMs = performance.now() - this.settleStart;
           this.stats.settleSize = [w, h];
@@ -1101,6 +1108,7 @@ class Viewer {
         if (this.changed || this.pointer) return true;
       }
       this.renderer.setTile(0, 0, 0, 0);
+      this.renderer.setTraceMix(1);
       this.phase = 'idle';
       this.stats.samples = this.frame;
       this.stats.refineSize = [w, h];

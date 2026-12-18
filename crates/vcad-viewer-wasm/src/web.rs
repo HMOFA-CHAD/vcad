@@ -138,9 +138,10 @@ struct Target {
 const DENOISE_WGSL: &str = r#"
 // composited: the source is the motion blend, already laid over the page, so
 // it is averaged as it is rather than premultiplied.
-// keep_edges: whether edge pixels keep their own average (see below); off
-// for a frame of a few samples, whose edges are mostly noise.
-struct D { step: i32, tris: u32, sigma_l: f32, composited: u32, keep_edges: u32, p0: u32, p1: u32, p2: u32 }
+// keep: how much edge pixels keep their own average (see below), 0 to 1:
+// none for a frame of a few samples, whose edges are mostly noise, rising
+// with the samples so the picture never steps from one to the other.
+struct D { step: i32, tris: u32, sigma_l: f32, composited: u32, keep: f32, p0: u32, p1: u32, p2: u32 }
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> d: D;
@@ -186,6 +187,12 @@ fn edge(q: vec2<i32>, c: vec4<f32>, size: vec2<u32>) -> vec4<f32> {
     return vec4<f32>(select(c.rgb, m.rgb / max(m.a, 1e-6), m.a > 1e-4), m.a);
 }
 fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
+// `a` toward `b` by `w`, premultiplied unless the source is composited.
+fn blend(a: vec4<f32>, b: vec4<f32>, w: f32) -> vec4<f32> {
+    if d.composited != 0u { return mix(a, b, w); }
+    let m = mix(vec4<f32>(a.rgb * a.a, a.a), vec4<f32>(b.rgb * b.a, b.a), w);
+    return vec4<f32>(select(a.rgb, m.rgb / max(m.a, 1e-6), m.a > 1e-4), m.a);
+}
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = textureDimensions(src);
@@ -204,7 +211,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let j = u32(p.y) * size.x + u32(p.x);
             let sj = surface_of(j);
             if sj != cid || (cid != MISS && dot(hits[j].xyz, cn) < 0.9) {
-                textureStore(out, q, edge(q, c, size));
+                textureStore(out, q, blend(edge(q, c, size), c, d.keep));
                 return;
             }
         }
@@ -215,23 +222,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out, q, c);
         return;
     }
-    // A silhouette pixel's class is one jittered ray's: leave the part's
-    // edge as the average has it.
-    if cid != GROUND && c.a < 0.98 && d.keep_edges != 0u {
-        textureStore(out, q, c);
-        return;
-    }
+    // A silhouette pixel's class is one jittered ray's: the part's edge is
+    // as the average has it. So is a pixel on any other edge (a part over a
+    // part, a seam): its average holds the edge's anti-aliasing, which
+    // filtering each side on its own would square off. Such a pixel keeps
+    // its own value by `keep`, and is filtered within its surface for the
+    // rest.
     let ch = hits[i];
-    // Nor a pixel on any other edge (a part over a part, a seam): its
-    // average holds the edge's anti-aliasing, which filtering each side on
-    // its own would square off.
-    for (var t = 0; t < 9 && d.keep_edges != 0u; t++) {
+    let sil = cid != GROUND && c.a < 0.98;
+    var on_edge = sil;
+    for (var t = 0; t < 9 && !on_edge; t++) {
         let p = clamp(q + vec2<i32>(t % 3 - 1, t / 3 - 1), vec2<i32>(0), vec2<i32>(size) - 1);
         let j = u32(p.y) * size.x + u32(p.x);
-        if surface_of(j) != cid || dot(hits[j].xyz, ch.xyz) < 0.9 {
-            textureStore(out, q, edge(q, c, size));
-            return;
-        }
+        if surface_of(j) != cid || dot(hits[j].xyz, ch.xyz) < 0.9 { on_edge = true; }
+    }
+    var kept = c;
+    if on_edge && !sil { kept = edge(q, c, size); }
+    if on_edge && d.keep >= 0.999 {
+        textureStore(out, q, kept);
+        return;
     }
     var k = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
     // Geometry weights first, and the local mean they give: luminance is
@@ -249,12 +258,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let j = u32(p.y) * size.x + u32(p.x);
         if surface_of(j) != cid { continue; }
         let s = textureLoad(src, p, 0);
-        if cid != GROUND && s.a < 0.98 && d.keep_edges != 0u { continue; }
+        // Edge taps count for as much as edges are not kept.
+        let pw = select(1.0, 1.0 - d.keep, cid != GROUND && s.a < 0.98);
+        if pw <= 0.0 { continue; }
         let nh = hits[j];
         let wn = pow(max(dot(ch.xyz, nh.xyz), 0.0), 32.0);
         let r = length(vec2<f32>(f32(dx), f32(dy))) * f32(d.step);
         let wz = select(exp(-abs(ch.w - nh.w) / (0.01 * ch.w * r + 1e-4)), 1.0, t == 12);
-        gw[t] = k[dx + 2] * k[dy + 2] * wn * wz;
+        gw[t] = k[dx + 2] * k[dy + 2] * wn * wz * pw;
         gsum += gw[t];
         glum += gw[t] * (luma(s.rgb) + s.a);
     }
@@ -273,17 +284,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         wsum += w;
     }
-    if wsum <= 1e-8 {
-        textureStore(out, q, c);
-        return;
+    var f = c;
+    if wsum > 1e-8 {
+        let m = sum / wsum;
+        f = m;
+        if d.composited == 0u {
+            f = vec4<f32>(select(c.rgb, m.rgb / max(m.a, 1e-6), m.a > 1e-4), m.a);
+        }
     }
-    let m = sum / wsum;
-    if d.composited != 0u {
-        textureStore(out, q, m);
-        return;
-    }
-    let rgb = select(c.rgb, m.rgb / max(m.a, 1e-6), m.a > 1e-4);
-    textureStore(out, q, vec4<f32>(rgb, m.a));
+    if on_edge { f = blend(f, kept, d.keep); }
+    textureStore(out, q, f);
 }
 "#;
 
@@ -291,10 +301,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// divided by √samples. See [`DENOISE_WGSL`].
 const DENOISE_SIGMA: f32 = 0.4;
 
-/// From how many samples edge pixels keep their own average, which holds
-/// their anti-aliasing; below it they are mostly noise and are filtered
-/// within their surface like any other.
-const KEEP_EDGES_FROM: f32 = 12.0;
+/// Edge pixels keep their own average, which holds their anti-aliasing,
+/// more and more from KEEP_EDGES_FROM samples, wholly from KEEP_EDGES_BY;
+/// before that they are mostly noise and are filtered within their surface
+/// like any other, then anti-aliased. A ramp, not a switch, so a refining
+/// picture does not step.
+const KEEP_EDGES_FROM: f32 = 6.0;
+const KEEP_EDGES_BY: f32 = 18.0;
 
 /// The raster tier's bounce, fitted to the traced frame's mean luminance
 /// over the product (the Pro, white, dark theme).
@@ -492,6 +505,8 @@ pub struct Renderer {
     raster_lights: Vec<kosm_render::gpu::GpuAreaLight>,
     /// The rectangle passes trace (`setTile`), or the whole frame.
     tile: Option<[u32; 4]>,
+    /// How much of a shown trace covers the last raster frame (`setTraceMix`).
+    trace_mix: f32,
     taa_layout: wgpu::BindGroupLayout,
     taa_params: wgpu::Buffer,
     /// Which history frame holds the latest blend; `None` when there is no
@@ -532,8 +547,12 @@ const BLIT_WGSL: &str = r#"
 // `hdr`: .x the display's headroom over SDR white (1 = an SDR canvas), .y 1
 // for an extended-range (rgba16float) canvas, .z 1 when the
 // source is the motion blend, already laid over the page.
-struct B { bg: vec4<f32>, hdr: vec4<f32> }
+// `under`: .x how much of the traced frame to show over the raster frame
+// in `under` (1: the traced frame alone), as samples land after a change.
+struct B { bg: vec4<f32>, hdr: vec4<f32>, under: vec4<f32> }
 @group(0) @binding(2) var<uniform> b: B;
+// The last raster frame (premultiplied), what a young trace is laid over.
+@group(0) @binding(3) var raster: texture_2d<f32>;
 fn decode(c: vec3<f32>) -> vec3<f32> {
     return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
 }
@@ -554,6 +573,12 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
     // hdr.z 2: a premultiplied source (the raster tier's resolve).
     if b.hdr.z > 1.5 {
         t = vec4<f32>(select(vec3<f32>(0.0), t.rgb / max(t.a, 1e-4), t.a > 1e-4), t.a);
+    }
+    // A young trace over the raster frame it replaces, mixed premultiplied.
+    if b.under.x < 0.999 {
+        let r = textureSampleLevel(raster, smp, v.uv, 0.0);
+        let m = mix(r, vec4<f32>(t.rgb * t.a, t.a), b.under.x);
+        t = vec4<f32>(select(vec3<f32>(0.0), m.rgb / max(m.a, 1e-4), m.a > 1e-4), m.a);
     }
     return vec4<f32>(resolve(t, b.hdr.z > 0.5 && b.hdr.z < 1.5), 1.0);
 }
@@ -648,6 +673,16 @@ impl Renderer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -827,7 +862,7 @@ impl Renderer {
         });
         let blit_bg = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer blit bg"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -847,6 +882,7 @@ impl Renderer {
             raster: Some(crate::raster::Raster::new(device)),
             raster_lights: Vec::new(),
             tile: None,
+            trace_mix: 1.0,
             taa_layout,
             taa_params,
             blit_bg,
@@ -1182,13 +1218,19 @@ impl Renderer {
     }
 
     fn write_blit_uniform(&self, ctx: &GpuContext, composited: bool) {
-        self.write_blit_mode(ctx, composited as u32 as f32);
+        self.write_blit_mode(ctx, composited as u32 as f32, self.trace_mix);
     }
 
     /// `mode`: 0 straight, 1 composited over the page, 2 premultiplied.
-    fn write_blit_mode(&self, ctx: &GpuContext, mode: f32) {
+    /// `under`: how much of the source to show over the last raster frame.
+    fn write_blit_mode(&self, ctx: &GpuContext, mode: f32, under: f32) {
         let extended = self.format == wgpu::TextureFormat::Rgba16Float;
-        let u: [f32; 8] = [
+        let under = if self.raster.as_ref().and_then(|r| r.last()).is_some() {
+            under
+        } else {
+            1.0
+        };
+        let u: [f32; 12] = [
             self.page[0],
             self.page[1],
             self.page[2],
@@ -1196,6 +1238,10 @@ impl Renderer {
             self.headroom,
             extended as u32 as f32,
             mode,
+            0.0,
+            under,
+            0.0,
+            0.0,
             0.0,
         ];
         ctx.queue
@@ -1450,20 +1496,30 @@ impl Renderer {
             // the motion history itself is left as it was.
             // A few-sample frame, whose edges were filtered within their
             // surfaces, then gets an anti-aliasing pass -> scratch[1].
-            let keep_edges = (samples >= KEEP_EDGES_FROM) as u32;
+            let keep =
+                ((samples - KEEP_EDGES_FROM) / (KEEP_EDGES_BY - KEEP_EDGES_FROM)).clamp(0.0, 1.0);
             let mut io = vec![
                 (shown, &target.scratch[0]),
                 (&target.scratch[0], &target.scratch[1]),
                 (&target.scratch[1], &target.scratch[0]),
             ];
-            if keep_edges == 0 {
+            if keep < 1.0 {
                 io.push((&target.scratch[0], &target.scratch[1]));
             }
             let last = io.len() - 1;
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
             for (it, (src, dst)) in io.iter().enumerate() {
                 let step = if it == 3 { 0 } else { 1 << it };
-                let u: [u32; 8] = [step, tris, sigma.to_bits(), composited, keep_edges, 0, 0, 0];
+                let u: [u32; 8] = [
+                    step,
+                    tris,
+                    sigma.to_bits(),
+                    composited,
+                    keep.to_bits(),
+                    0,
+                    0,
+                    0,
+                ];
                 ctx.queue
                     .write_buffer(&self.denoise_params[it], 0, bytemuck::cast_slice(&u));
                 let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1567,6 +1623,12 @@ impl Renderer {
                             binding: 2,
                             resource: self.blit_bg.as_entire_binding(),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(
+                                self.raster.as_ref().and_then(|r| r.last()).unwrap_or(shown),
+                            ),
+                        },
                     ],
                 });
                 pass.set_pipeline(&self.blit);
@@ -1585,6 +1647,15 @@ impl Renderer {
     #[wasm_bindgen(js_name = setTile)]
     pub fn set_tile(&mut self, x: u32, y: u32, w: u32, h: u32) {
         self.tile = (w > 0 && h > 0).then_some([x, y, w, h]);
+    }
+
+    /// How much of each traced frame shown from now on covers the last
+    /// raster frame, 0 to 1 (1, the default: the trace alone). A young
+    /// trace is laid over the raster frame it replaces, and takes over as
+    /// its samples land.
+    #[wasm_bindgen(js_name = setTraceMix)]
+    pub fn set_trace_mix(&mut self, w: f32) {
+        self.trace_mix = w.clamp(0.0, 1.0);
     }
 
     /// Draw the scene with the raster tier at `width` × `height` (the
@@ -1633,7 +1704,7 @@ impl Renderer {
         let mut raster = self.raster.take();
         if let Some(r) = raster.as_mut() {
             if let Some(view) = r.draw(&ctx.device, &ctx.queue, size, &frame) {
-                self.write_blit_mode(ctx, 2.0);
+                self.write_blit_mode(ctx, 2.0, 1.0);
                 self.blit_to_canvas(ctx, view);
             }
         }

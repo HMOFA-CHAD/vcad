@@ -48,8 +48,8 @@ Behaviour worth knowing:
 
 - **Draw, then trace, then stop.** While the pointer is down or something
   changed, each change is drawn once by the raster tier (below); 100 ms
-  after the last change the tracer takes over, emits `settled` when its
-  first frame is shown, and stops at 96 samples, scheduling nothing more
+  after the last change the tracer takes over, emits `settled` once its
+  frames have fully replaced the raster one, and stops at 96 samples, scheduling nothing more
   until the next change. A stream of changes (a joint on a slider) is
   treated like a drag. Nothing moves on its own unless `play()` is called,
   and `play()` refuses under `prefers-reduced-motion`.
@@ -84,10 +84,12 @@ Behaviour worth knowing:
 - **At rest the tracer takes over, at full size.** 100 ms after the last
   change the tracer starts at the canvas's own resolution, in horizontal
   bands of about 0.4 MP (about 45 ms each, so a drag that starts mid-trace
-  waits for one band, not a frame). The raster frame stays up until the
-  trace has 8 samples (about 2.6 s at 1920×1600), then the trace is shown
-  and refines on to 96. The `settled` event fires on that first traced
-  frame.
+  waits for one band, not a frame). Every whole traced frame is shown
+  (about every 0.38 s at 1920×1600), laid over the raster frame it replaces
+  by (samples / 12)^1.5, so the picture slides from raster to trace as
+  samples land: no step between shown frames moves more than about 0.5 % of
+  the pixels visibly (the cut it replaces moved 18 %). From 12 samples it
+  is the trace alone, and `settled` fires; it refines on to 96.
 - **The tracer's budget.** On an M-series Mac a pixel-sample costs about
   110 ns whatever the path depth (1 to 6 bounces measured the same), so a
   960×800 frame of one sample is about 84 ms: too slow for motion at any
@@ -103,11 +105,11 @@ Behaviour worth knowing:
   floor or backdrop, a turned normal or a depth step. Its luminance
   tolerance shrinks as 1/√samples. Backdrop pixels pass through, so the
   page colour is exact. `denoise: false` (demo: `?nodenoise`) shows the
-  bare average. From 12 samples a pixel on an edge keeps its own average,
-  so settled edges stay anti-aliased; below that edges are mostly noise
-  and are filtered within their own surface like the rest, then an
-  anti-aliasing pass blends each edge pixel with its 3×3 once the frame is
-  clean.
+  bare average. A pixel on an edge keeps its own average more and more
+  from 6 samples, wholly from 18, so settled edges stay anti-aliased; before
+  that edges are mostly noise and are filtered within their own surface
+  like the rest, then an anti-aliasing pass blends each edge pixel with its
+  3×3. A ramp, not a switch, so a refining picture never steps.
 - **Settling drops sparkle.** A settling average drops sparkle as it lands: a sample brighter than 16 times its
   pixel's running mean is scaled down to that (kosm's outlier cap; on the
   stills this removes 70-90 % of the specks for mean ΔE under 0.1).
