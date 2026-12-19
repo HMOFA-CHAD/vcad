@@ -1351,9 +1351,9 @@ fn route_all_once(
 /// See [`route_all_once`] for the routing itself. A pour is a routing decision
 /// the router made on the caller's behalf, so it is held to the same standard
 /// as the copper: a poured net that ends up open has its pour withdrawn and the
-/// board re-routed. If any poured net is still open once the retries run out, no
-/// pour is returned at all. If other nets remain open, a pour-free route is
-/// also tried and wins when it closes strictly more nets.
+/// board re-routed. Only an open net loses its pour; a pour whose net closes
+/// with it is always kept.
+/// Each pour kept or withdrawn is logged with its reason.
 pub fn route_all_with_opts(
     pcb: &Pcb,
     width: f64,
@@ -1381,49 +1381,32 @@ fn withdraw_stranding_pours(
     let mut best = route(opts);
     let mut retry = opts.clone();
     let mut withdrawn: Vec<String> = Vec::new();
-    let mut withdraw = |zones: &[Zone], nets: Option<&[String]>, why: &str| {
-        for z in zones {
-            if nets.is_some_and(|n| !n.contains(&z.net)) {
-                continue;
-            }
-            let line = format!("pour {} on {:?} withdrawn: {why}", z.net, z.layer);
-            log::warn!("{line}");
-            withdrawn.push(line);
-        }
-    };
     // Each pass excludes at least one more net, so this ends.
     loop {
         let open = stranded(&best);
         if open.is_empty() {
             break;
         }
-        withdraw(
-            &best.zones,
-            Some(&open),
-            "its net stayed open with the pour (routed without it)",
-        );
+        for z in best.zones.iter().filter(|z| open.contains(&z.net)) {
+            let line = format!(
+                "pour {} on {:?} withdrawn: its net stayed open with the pour (routed without it)",
+                z.net, z.layer
+            );
+            log::warn!("{line}");
+            withdrawn.push(line);
+        }
         retry.pour_policy.excluded_nets.extend(open);
         best = route(&retry);
     }
-    if best.zones.is_empty() || best.unrouted_nets.is_empty() {
-        best.withdrawn_pours = withdrawn;
-        return best;
-    }
-    let mut no_pours = opts.clone();
-    no_pours.pour_policy.enabled = false;
-    let mut bare = route(&no_pours);
-    if bare.unrouted_nets.len() < best.unrouted_nets.len() {
-        withdraw(
-            &best.zones,
-            None,
-            &format!(
-                "a pour-free route left {} nets open instead of {}",
-                bare.unrouted_nets.len(),
-                best.unrouted_nets.len()
-            ),
+    // Every pour left belongs to a net that closes with it, and is kept: a
+    // pour-free route that closes other nets does not buy back a pour whose
+    // net closes with it (a 10 A port path outweighs any count of signal nets).
+    for z in &best.zones {
+        log::info!(
+            "pour {} on {:?} kept: its net closes with it",
+            z.net,
+            z.layer
         );
-        bare.withdrawn_pours = withdrawn;
-        return bare;
     }
     best.withdrawn_pours = withdrawn;
     best
@@ -6603,32 +6586,20 @@ mod tests {
         );
     }
 
-    /// When the pours aren't the stranded nets but other nets stay open, a
-    /// pour-free route wins only by closing more of them.
+    /// A pour whose net closes with it is kept, even when other nets stay
+    /// open: no pour-free route is tried to buy them back with it.
     #[test]
-    fn a_pour_free_route_wins_only_by_closing_more_nets() {
+    fn a_pour_whose_net_closes_is_kept_while_other_nets_stay_open() {
         let opts = RouteOptions::default();
-        let better = withdraw_stranding_pours(&opts, |o| {
-            if o.pour_policy.enabled {
-                route_result(&["GND"], &["SIG"])
-            } else {
-                route_result(&[], &[])
-            }
+        let mut calls = 0;
+        let got = withdraw_stranding_pours(&opts, |o| {
+            calls += 1;
+            assert!(o.pour_policy.enabled, "no pour-free route");
+            route_result(&["P3_OUT"], &["SIG"])
         });
-        assert!(better.zones.is_empty() && better.unrouted_nets.is_empty());
-        assert_eq!(
-            better.withdrawn_pours,
-            vec!["pour GND on FCu withdrawn: a pour-free route left 0 nets open instead of 1"]
-        );
-        let tie = withdraw_stranding_pours(&opts, |o| {
-            if o.pour_policy.enabled {
-                route_result(&["GND"], &["SIG"])
-            } else {
-                route_result(&[], &["SIG"])
-            }
-        });
-        assert_eq!(tie.zones.len(), 1, "a tie keeps the pour");
-        assert!(tie.withdrawn_pours.is_empty());
+        assert_eq!(calls, 1);
+        assert_eq!(got.zones.len(), 1, "the closed net keeps its pour");
+        assert!(got.withdrawn_pours.is_empty(), "{:?}", got.withdrawn_pours);
     }
 
     /// The routed claim is fail-closed: a pad DRC sees stranded makes its net
