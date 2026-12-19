@@ -1,11 +1,11 @@
 // What the stage demos share: a viewer on #stage in the studio look, a scroll stand-in (a range input that drives
 // the chapter's setters, as the shop's scroll does), chapter buttons, part labels and a log.
-// Flags: ?noraster (trace everything), ?light (the light studio), ?nolabels.
+// Flags: ?noraster (trace everything), ?trace (the tracer takes over at rest), ?light (the light studio), ?nolabels.
 
 import { supported, createViewer } from '../dist/viewer.js';
 
 const q = new URLSearchParams(location.search);
-export const flags = { noraster: q.has('noraster'), light: q.has('light'), labels: !q.has('nolabels') };
+export const flags = { noraster: q.has('noraster'), trace: q.has('trace'), light: q.has('light'), labels: !q.has('nolabels') };
 
 const log = document.getElementById('log');
 export const say = (s) => {
@@ -24,6 +24,7 @@ export async function stage(scene, opts = {}) {
     studio: flags.light ? 'light' : 'dark',
     fit: 'product',
     raster: !flags.noraster,
+    trace: flags.trace,
     ...opts,
   });
   viewer.on('error', (e) => say(`error: ${e.message}`));

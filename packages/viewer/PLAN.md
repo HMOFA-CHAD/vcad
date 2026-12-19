@@ -145,7 +145,7 @@ Demos (each scrubbed like the page's scroll, checked in raster and `?noraster`, 
 | `demo/configurator.html` | 4, 6, 8 |
 
 Also: the studio rig lit a palm-sized product blown white (its panels are sized in product diagonals at fixed
-watts, so irradiance goes as 1/diagonal²); under 0.6 m the exposure is now scaled back by (diag / 0.6 m)².
+watts, so irradiance goes as 1/diagonal²); under 0.5 m (below every arm: Lymb Mini is 0.64 m bare) the exposure is now scaled back by (diag / 0.5 m)².
 Differences from the sketches above: `setFocus` margins are `fitMargin` units (0.1 reads as a close-up, not 0.3);
 the Skul desk is a stand-in body with a `top` mount, landing via `placeBody('main', { mount: 'top', body: 'desk' },
 { t, from: { mount: 'neck', body: 'rose' }, lift })`.

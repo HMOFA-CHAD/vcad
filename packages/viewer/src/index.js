@@ -276,7 +276,7 @@ const STUDIO_EXPOSURE = { dark: 0.3, light: 0.5 };
 // The rig's panels are sized and placed in product diagonals at fixed watts, so the light on the product goes as
 // 1/diagonal²: tuned on the arms, a palm-sized board would come out blown white. Under this diagonal (metres) the
 // exposure is scaled back so a small product is lit as one this size is.
-const STUDIO_SMALL_M = 0.6;
+const STUDIO_SMALL_M = 0.5; // under every arm: Lymb Mini is 0.64 m across bare
 // Set dressing the studio look leaves out: the desk, anything not on the arm and not a tool.
 const isSet = (n) => n.name === 'desk';
 
@@ -3222,7 +3222,14 @@ class Viewer {
   // Whether the tracer may take over at rest: not while the raster-only set dressing is out.
   _tracing() {
     // Props are raster only too: a placed or carried one would vanish under the tracer.
-    return this.trace && !(this.bench?.k > 0 || this.scaleRef || this.reachState?.k > 0 || this.propAt.size || this.carry);
+    return this.trace && !(this.bench?.k > 0 || this.scaleRef || this.reachState?.k > 0 || this.propAt.size || this.carry || this._ghosted());
+  }
+
+  // A part drawn see-through (setOpacity between 0 and 1): the tracer has no partial coverage, so it would cut the
+  // ghost away when the picture settles. The raster tier keeps the picture while one is out.
+  _ghosted() {
+    const part = (m) => [...m.values()].some((o) => o > 0.02 && o < 0.98);
+    return part(this.pageOp) || [...this.extras.values()].some((x) => part(x.pageOp));
   }
 
   // ---- motion

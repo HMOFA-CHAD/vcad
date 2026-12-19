@@ -33,6 +33,7 @@
     viewer.spin(0);
     viewer.setHidden([]);
     viewer.setOpacity('*', 1);
+    viewer.setToolSeat(0);
     viewer.setFocus(null);
     if (viewer.stats.tool !== tool) await viewer.setTool(tool);
     return t;
