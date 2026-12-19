@@ -20,6 +20,8 @@ const types = {
   '.json': 'application/json',
   '.wasm': 'application/wasm',
   '.gz': 'application/gzip',
+  '.css': 'text/css; charset=utf-8',
+  '.glb': 'model/gltf-binary',
 };
 
 createServer((req, res) => {

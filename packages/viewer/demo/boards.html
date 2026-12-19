@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@vcad/viewer: small products (Nerv, Nogn, Hart, Torc)</title>
+<link rel="stylesheet" href="stage.css">
+</head>
+<body>
+<main>
+  <h1>Small static products: turntable, stack, inside a robot</h1>
+  <p class="note">Stand-in geometry (boxes), not the products: <code>demo/fixtures/make.mjs</code>. The board is the main
+    scene; the compute hat sits on its <code>hat</code> mount; Lymb Pro and Rose come in as extra parts. Drag the
+    scrubber as the page's scroll would.</p>
+  <div class="stage"><canvas id="stage"></canvas><div class="labels" id="labels"></div></div>
+  <div class="row" id="chapters"></div>
+  <div class="row"><b>scroll</b><input id="scrub" type="range" min="0" max="0.9999" step="0.0005" value="0"></div>
+  <pre id="log"></pre>
+</main>
+<script type="module">
+  import { stage, chapters, labels, say } from './stage.js';
+
+  const LYMB = '../scenes/lymb/pro/scene.json';
+  const viewer = await stage('../scenes/fixtures/board/scene.json');
+  const label = labels(viewer, []);
+  // Where the board sits inside Lymb's base, and the pack inside Rose's chest: added at run time (addMounts), so
+  // neither host is re-baked for the demo.
+  const NERV_IN_LYMB = { origin: [0, 0, 22], rotation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] };
+  const PACK_IN_ROSE = { origin: [12, 0, 1300], rotation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] };
+  let token = 0;
+
+  const reset = async (keep = []) => {
+    const t = ++token;
+    for (const a of viewer.getArms()) if (!keep.includes(a.id)) viewer.removeArm(a.id);
+    viewer.spin(0);
+    viewer.setExplode(0);
+    viewer.setHidden([]);
+    viewer.setFocus(null);
+    return t;
+  };
+
+  chapters(viewer, [
+    {
+      name: 'hero turntable',
+      async enter(v) {
+        await reset();
+        await v.placeBody('main', { at: [0, 0, 0] });
+        v.setView(-35, 22, { ms: 600 });
+        v.spin(14);
+        label([]);
+      },
+    },
+    {
+      name: 'the stack, exploded (scroll)',
+      async enter(v) {
+        const t = await reset(['hat']);
+        await v.placeBody('main', { at: [0, 0, 0] });
+        if (!v.getArms().some((a) => a.id === 'hat')) await v.addBody('hat', '../scenes/fixtures/hat/scene.json', { mount: 'hat', body: 'main', explode: [0, 0, 34] });
+        if (t !== token) return;
+        v.setView(-40, 28, { ms: 700 });
+        label([
+          { name: 'mcu' }, { name: 'drivers' }, { name: 'connectors' },
+          { name: 'soc', arm: 'hat', text: 'SoC' }, { name: 'heatsink', arm: 'hat' },
+        ]);
+      },
+      at(v, k) {
+        v.setExplode(Math.min(1, k * 1.6));
+      },
+    },
+    {
+      name: 'where it goes: inside Lymb',
+      async enter(v) {
+        const t = await reset(['hat', 'lymb']);
+        if (!v.getArms().some((a) => a.id === 'hat')) await v.addBody('hat', '../scenes/fixtures/hat/scene.json', { mount: 'hat', body: 'main' });
+        if (!v.getArms().some((a) => a.id === 'lymb')) await v.addArm('lymb', LYMB, { at: [0, 0, 0], tool: 'knub' });
+        if (t !== token) return;
+        v.addMounts('lymb', { nerv: NERV_IN_LYMB });
+        v.setOpacity('*', 0.2, { arm: 'lymb' });
+        v.setFocus({ arm: 'lymb', select: ['base', 'turret'] }, { ms: 900 });
+        v.setView(-30, 30, { ms: 900 });
+        label([{ name: 'pcb', text: 'controller' }, { name: 'pcb', arm: 'hat', text: 'compute' }]);
+        await v.placeBody('main', { mount: 'nerv', body: 'lymb' }, { ms: 1400, lift: 160 });
+      },
+      at(v, k) {
+        // The scroll pulls the ghost back to solid at the end of the chapter.
+        v.setOpacity('*', 0.2 + 0.8 * Math.max(0, (k - 0.6) / 0.4), { arm: 'lymb' });
+      },
+    },
+    {
+      name: 'Hart in Rose, chest ghosted',
+      async enter(v) {
+        const t = await reset(['rose', 'pack']);
+        v.setHidden(['*']);
+        if (!v.getArms().some((a) => a.id === 'rose')) await v.addBody('rose', '../scenes/rose/scene.json', { at: [0, 0, 0] });
+        if (t !== token) return;
+        v.addMounts('rose', { pack: PACK_IN_ROSE });
+        if (!v.getArms().some((a) => a.id === 'pack')) await v.addBody('pack', '../scenes/fixtures/pack/scene.json', { mount: 'pack', body: 'rose' });
+        if (t !== token) return;
+        v.setOpacity(['chest', 'head'], 0.15, { arm: 'rose', ms: 700 });
+        v.setFocus({ arm: 'rose', select: ['chest'] }, { ms: 900, margin: 0.08 });
+        v.setView(-50, 18, { ms: 900 });
+        label([{ name: 'shell', arm: 'pack', text: 'battery' }]);
+      },
+      at(v, k) {
+        v.setFocus({ arm: 'rose', select: ['chest'] }, { k: 1 - Math.max(0, (k - 0.5) / 0.5) * 0.8, margin: 0.08 });
+      },
+    },
+  ]);
+  say('ready');
+</script>
+</body>
+</html>

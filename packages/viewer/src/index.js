@@ -273,6 +273,10 @@ const STUDIO_THEMES = { dark: 1, light: 2 };
 // Panel strength per theme, against the Blender match (1). Half keeps a dark colourway dark and a white one
 // shaded rather than pressed flat against white; the dark page goes lower again, a night shot.
 const STUDIO_EXPOSURE = { dark: 0.3, light: 0.5 };
+// The rig's panels are sized and placed in product diagonals at fixed watts, so the light on the product goes as
+// 1/diagonal²: tuned on the arms, a palm-sized board would come out blown white. Under this diagonal (metres) the
+// exposure is scaled back so a small product is lit as one this size is.
+const STUDIO_SMALL_M = 0.5; // under every arm: Lymb Mini is 0.64 m across bare
 // Set dressing the studio look leaves out: the desk, anything not on the arm and not a tool.
 const isSet = (n) => n.name === 'desk';
 
@@ -322,6 +326,18 @@ const scale = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const norm = (a) => scale(a, 1 / (Math.hypot(a[0], a[1], a[2]) || 1));
+
+// A joint's short name: the part of its name before the first '_' ('J2' for 'J2_sho_pitch'), where no other joint
+// of the scene shares it; else its full name (a leg's 'FL_hip' and 'FL_knee' keep theirs).
+function shortName(manifest, j) {
+  const pre = j.name.split('_')[0];
+  return manifest.joints.filter((o) => o.name.split('_')[0] === pre).length > 1 ? j.name : pre;
+}
+
+// The joint `name` names: its full name, else a short name (see shortName).
+function findJoint(manifest, name) {
+  return manifest.joints.find((j) => j.name === name) ?? manifest.joints.find((j) => shortName(manifest, j) === name);
+}
 
 // Solve the small symmetric positive system A x = b (Gaussian elimination, A is n x n row-major).
 function solve(A, b, n) {
@@ -518,6 +534,7 @@ const SWAP_MS = 1400; // a swapTool's default length
 const SWAP_TWIST = 45 * DEG; // the lens-mount turn
 const SWAP_BACK = 0.45; // how far a tool backs off its mount, a share of its own length
 const STAGE_FADE_MS = 450; // bench / reach fade
+const RIG_EASE_MS = 700; // the studio rig easing to what is shown now
 // Page colours per studio theme, with the bench's and the reach shell's defaults (display-encoded rgb).
 const BENCH_COLOR = { dark: [0.11, 0.097, 0.084], light: [0.855, 0.825, 0.77] };
 const REACH_STYLE = { dark: { color: [0.96, 0.92, 0.86], opacity: 0.16 }, light: { color: [0.2, 0.17, 0.14], opacity: 0.13 } };
@@ -833,8 +850,23 @@ class Viewer {
     this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
     this.hand = null; // { id, plane point, offset } while the tool is held
     this.slideQ = new Map(); // sliding joint name -> its value (mm), where the page has set it
+    // The page's own say over the main scene's instances (an extra part has the same fields): selectors hidden
+    // (setHidden) and opacity by instance name (setOpacity), kept across loadScene by name.
+    this.hideSel = [];
+    this.pageOp = new Map();
+    this._hideIdx = new Set(); // hideSel resolved to instance indices
+    this._swapOp = new Map(); // instance -> a swapTool's fade
+    this._seatOff = new Map(); // instance -> the tool's offset off its seat (setToolSeat)
+    this._staticEx = new Map(); // instance -> its exploded translation at the current t (scenes without joints)
+    this.seatT = 0;
+    // Where the main scene stands (placeBody('main', ...)): its instances get this through their offsets.
+    this.place = IDENT;
+    this.placeSpec = null;
+    this.focus = null; // setFocus: { target, k }
+    this._rig = null; // the studio rig as drawn: { c, diag }, easing toward the shown product's
     // Extra parts packed into the same scene (addArm, addBody): id -> { id, kind, manifest, kin, place, tool, ... }.
     this.extras = new Map();
+    this._mountsFor = new Map(); // scene URL -> mounts added with addMounts('main', ...)
     this._baked = new Map(); // absolute scene URL -> Promise({ base, manifest, nodes, tris }), so a second arm is not refetched
     this.extraProps = new Map(); // prop id -> its GLB's URL, added with loadProp (kept across scenes)
     this.propDefs = new Map(); // prop id -> { groups, materials, bounds } for the current scene
@@ -877,6 +909,11 @@ class Viewer {
   }
 
   // ---- events
+
+  /** The main scene's manifest: the viewer stands in for its own main part (see _partOf). */
+  get manifest() {
+    return this.scene?.manifest;
+  }
 
   emit(type, payload) {
     for (const fn of [...this.listeners[type]]) {
@@ -956,6 +993,8 @@ class Viewer {
     const part = { manifest, nodes, tris: triangles, chunks: new Map() };
     if (tool) part.chunks.set(tool, chunk);
     this._baked.set(new URL(url, document.baseURI).href, Promise.resolve({ base, manifest: structuredClone(manifest), nodes, tris: triangles }));
+    const added = this._mountsFor.get(new URL(url, document.baseURI).href);
+    if (added) manifest.mounts = { ...(manifest.mounts ?? {}), ...added };
     this.scene = {
       base,
       manifest,
@@ -972,6 +1011,10 @@ class Viewer {
 
     this.sceneUrl = url;
     this._offsets = new Map();
+    this._swapOp = new Map();
+    this._seatOff = new Map();
+    this._staticEx = new Map();
+    this._rig = null;
     this._explodeSigns = null;
     this._cans = null;
     this.isReady = false;
@@ -994,6 +1037,8 @@ class Viewer {
     if (this.fitLock?.auto) this._addFitRef(url, manifest);
     this._loadProps(props);
     this._applyExplode();
+    this._applySeat();
+    this._pushMainAll();
     this._restoreExtras();
     this._applyStage();
     // The camera's direction is the viewer's, kept across scenes; where it
@@ -1107,7 +1152,7 @@ class Viewer {
     this._upload();
     this._showTool();
     this._applySlides();
-    for (const [i, off] of this._offsets) this.renderer.setInstanceOffset(i, rows12(off));
+    this._pushMainAll();
     this._applyColorway();
     this.kin.q.forEach((v, i) => this.renderer.setAngle(i, v));
     this.kin.slides.forEach((v, i) => (v[0] || v[1] || v[2]) && this.renderer.setLinkSlide(i, v[0], v[1], v[2]));
@@ -1128,76 +1173,243 @@ class Viewer {
       this._showExtra(x);
       this._poseExtra(x);
     }
+    // The main scene changed under them: whatever is mounted on it lands on its mounts as they are now.
+    this._reattach('main');
   }
 
-  // An extra arm shows its own tool's instances (or its bare flange); set dressing (a desk) never.
+  // An extra arm shows its own tool's instances (or its bare flange); set dressing (a desk) never; nor what the
+  // page hid (setHidden, or addArm's `hide`).
   _showExtra(x) {
+    x._hideIdx = this._selectAll(x, x.hideSel);
     x.manifest.instances.forEach((n, i) => {
-      const on = !isSet(n) && !x.hidden.has(n.name.split('#')[0]) && (n.tool === undefined || n.tool === (x.tool ?? null));
-      this.renderer.setVisible(x.at.instBase + i, on);
+      this.renderer.setVisible(x.at.instBase + i, this._drawn(x, n, i));
+      this.renderer.setInstanceOpacity(x.at.instBase + i, x.pageOp.get(n.name) ?? 1);
     });
   }
 
   // An extra part is placed by its instances' own-frame offsets, so the wasm needs no new links: the wasm poses
   // instance i at fk(link) * offset, and fk(link)^-1 * place * fk(link) * own makes that place * fk(link) * own
-  // (own: a sliding joint's offset). Called after every change to the part's angles, slides or place.
+  // (own: a sliding joint's offset, then its exploded translation). Called after every change to the part's
+  // angles, slides, explode or place.
   _poseExtra(x) {
     const T = x.kin.fk();
     x.manifest.instances.forEach((n, i) => {
-      const own = this._slideOffset(i, x);
       const L = n.link == null ? IDENT : T[n.link];
-      let off = after(x.place, own ? after(L, own) : L);
-      off = after(invert(L), off);
+      const off = after(invert(L), this._extraInstancePose(x, n, i, T));
       this.renderer.setInstanceOffset(x.at.instBase + i, rows12(off));
     });
   }
 
-  // Instance i of extra part x, posed in the world now.
+  // Instance i of extra part x, posed in the world now: its place (and the part's exploded lift), its link, its
+  // own exploded translation, its slide.
   _extraInstancePose(x, n, i, T = x.kin.fk()) {
-    const own = this._slideOffset(i, x);
+    let own = this._slideOffset(i, x);
+    const ex = x._staticEx?.get(i);
+    if (ex) own = own ? { r: own.r, t: add(own.t, ex) } : { r: IDENT.r, t: ex };
     const L = n.link == null ? IDENT : T[n.link];
-    return after(x.place, own ? after(L, own) : L);
+    const lift = x.explode && this.explodeT ? scale(x.explode, this.explodeT) : null;
+    const P = lift ? { r: x.place.r, t: add(x.place.t, lift) } : x.place;
+    return after(P, own ? after(L, own) : L);
   }
 
-  // Exactly one end-of-arm instance is visible: the active tool's, or the
-  // bare flange when there is none.
-  _showTool() {
+  // ---- instance state: what the page hid, ghosted or moved, one place for every writer
+
+  // The indices of part P's instances that `sel` names: an instance ('fore', or 'fore#1'), a link, a part (the
+  // scene's `parts`), '@tool' (the shown tool's), '@arm' (everything that is not a tool), '*'.
+  _select(P, sel) {
+    const m = P.manifest;
+    const out = [];
+    const part = (m.parts ?? []).find((p) => p.name === sel);
+    const names = part ? new Set(part.instances) : null;
+    m.instances.forEach((n, i) => {
+      const base = n.name.split('#')[0];
+      const hit = sel === '*' ? true
+        : sel === '@tool' ? n.tool != null && n.tool === (P.tool ?? null)
+        : sel === '@arm' ? n.tool === undefined && !isSet(n)
+        : names ? names.has(n.name) || names.has(base)
+        : n.name === sel || base === sel || (n.link != null && m.links[n.link]?.name === sel);
+      if (hit) out.push(i);
+    });
+    return out;
+  }
+
+  _selectAll(P, sels) {
+    const out = new Set();
+    for (const s of sels ?? []) for (const i of this._select(P, s)) out.add(i);
+    return out;
+  }
+
+  // Whether part P's instance i is drawn at all: its tool rule, set dressing, what the page hid.
+  _drawn(P, n, i) {
+    if (P._hideIdx?.has(i)) return false;
+    if (P === this) return n.tool === undefined ? !(this.studio && isSet(n)) : n.tool === (this.tool ?? null);
+    return !isSet(n) && (n.tool === undefined || n.tool === (P.tool ?? null));
+  }
+
+  // Whether it counts as shown (framing, the studio rig, labels): drawn, and not faded all the way out.
+  _counts(P, n, i) {
+    if (!this._drawn(P, n, i) || isSet(n)) return false;
+    if (P === this && this.tool && n.name === 'bare') return false; // the bare flange is under the tool
+    const op = (P.pageOp.get(n.name) ?? 1) * (P === this ? (this._swapOp.get(i) ?? 1) : 1);
+    return op > 0.02;
+  }
+
+  // Main instance i's own-frame offset before its link: the tool's seat offset, after its exploded translation,
+  // after the rest (a swap, an exploded motor can, a slide). Null for none.
+  _mainOff(i) {
+    let off = this._offsets.get(i) ?? null;
+    const ex = this._staticEx.get(i);
+    if (ex) off = off ? { r: off.r, t: add(off.t, ex) } : { r: IDENT.r, t: ex };
+    const s = this._seatOff.get(i);
+    if (s) off = off ? after(s, off) : s;
+    return off;
+  }
+
+  // Main instance i's offset to the wasm, with the main scene's place when it stands somewhere else.
+  _pushMain(i, T = null) {
+    if (!this.renderer || !this.scene) return;
+    let off = this._mainOff(i);
+    if (this.place !== IDENT) {
+      const n = this.scene.manifest.instances[i];
+      T ??= this.kin.fk();
+      const L = n.link == null ? IDENT : T[n.link];
+      off = after(invert(L), after(this.place, off ? after(L, off) : L));
+    }
+    this.renderer.setInstanceOffset(i, off ? rows12(off) : []);
+  }
+
+  _pushMainAll() {
+    if (!this.renderer || !this.scene || !this.kin) return;
+    const T = this.place !== IDENT ? this.kin.fk() : null;
+    this.scene.manifest.instances.forEach((_, i) => this._pushMain(i, T));
+  }
+
+  // Main instance opacities: the page's, times a swap's fade.
+  _pushOpacity() {
+    if (!this.renderer || !this.scene) return;
     this.scene.manifest.instances.forEach((n, i) => {
-      const on = n.tool === undefined ? !(this.studio && isSet(n)) : n.tool === (this.tool ?? null);
-      this.renderer.setVisible(i, on);
+      this.renderer.setInstanceOpacity(i, (this.pageOp.get(n.name) ?? 1) * (this._swapOp.get(i) ?? 1));
     });
   }
 
-  // The studio rig, sized and centred for this scene: on the product's bbox centre, scaled by its
-  // rest bounds (not its pose, so the lights hold still while the arm moves).
+  // Exactly one end-of-arm instance is visible: the active tool's, or the
+  // bare flange when there is none; less what the page hid.
+  _showTool() {
+    this._hideIdx = this._selectAll(this, this.hideSel);
+    this.scene.manifest.instances.forEach((n, i) => this.renderer.setVisible(i, this._drawn(this, n, i)));
+    this._pushOpacity();
+  }
+
+  // The studio rig, sized and centred for what is shown: on its bbox centre, scaled by its rest bounds (not its
+  // pose, so the lights hold still while the arm moves), easing when what is shown changes (a part hidden, faded
+  // in, placed) so the light never jumps.
   _applyStudio() {
     const m = this.scene.manifest;
     if (!this.studio) return void this.renderer.setStudio(0, 0, 0, 0, 1, 1000, 1);
     const lo = [Infinity, Infinity, Infinity];
     const hi = [-Infinity, -Infinity, -Infinity];
-    for (const n of m.instances) {
-      if (isSet(n) || (n.tool !== undefined && n.tool !== (this.tool ?? null))) continue;
-      if (this.tool && n.name === 'bare') continue; // the bare flange is under the tool
-      for (let k = 0; k < 3; k++) {
-        lo[k] = Math.min(lo[k], n.bounds[0][k]);
-        hi[k] = Math.max(hi[k], n.bounds[1][k]);
+    const take = (M, b) => {
+      for (let c = 0; c < 8; c++) {
+        const p = apply(M, [b[c & 1][0], b[(c >> 1) & 1][1], b[(c >> 2) & 1][2]]);
+        for (let k = 0; k < 3; k++) (lo[k] = Math.min(lo[k], p[k])), (hi[k] = Math.max(hi[k], p[k]));
       }
-    }
+    };
+    m.instances.forEach((n, i) => this._counts(this, n, i) && take(this.place, n.bounds));
     // Extra parts by their rest bounds where they are placed (re-read when a part comes, goes or lands).
     for (const x of this.extras.values()) {
-      for (const n of x.manifest.instances) {
-        if (isSet(n) || n.tool !== undefined) continue;
-        for (let c = 0; c < 8; c++) {
-          const p = apply(x.place, [n.bounds[c & 1][0], n.bounds[(c >> 1) & 1][1], n.bounds[(c >> 2) & 1][2]]);
-          for (let k = 0; k < 3; k++) (lo[k] = Math.min(lo[k], p[k])), (hi[k] = Math.max(hi[k], p[k]));
-        }
-      }
+      x.manifest.instances.forEach((n, i) => n.tool === undefined && this._counts(x, n, i) && take(x.place, n.bounds));
     }
-    const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+    if (!(lo[0] <= hi[0])) m.instances.forEach((n) => !isSet(n) && n.tool === undefined && take(this.place, n.bounds));
+    const goal = { c: [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2), diag: Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) };
+    const was = this._rig;
+    const moved = was && (Math.abs(was.goal.diag - goal.diag) > 0.5 || Math.hypot(...sub(was.goal.c, goal.c)) > 0.5);
+    if (!was || this._reducedMotion()) this._rig = { cur: goal, goal };
+    else if (moved) {
+      const from = { c: was.cur.c.slice(), diag: was.cur.diag };
+      this._rig = { cur: from, goal };
+      this._fade('rig', 0, 1, RIG_EASE_MS, (k) => {
+        this._rig.cur = { c: from.c.map((v, q) => v + (goal.c[q] - v) * k), diag: from.diag + (goal.diag - from.diag) * k };
+        this._pushStudio();
+      });
+      return;
+    }
+    this._pushStudio();
+  }
+
+  _pushStudio() {
+    if (!this.studio || !this._rig) return;
+    const m = this.scene.manifest;
     const perMetre = { mm: 1000, cm: 100, m: 1 }[m.units] ?? 1000;
     // On the product's centre, as the Blender studio does, not the camera target.
-    const [cx, cy, cz] = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
-    this.renderer.setStudio(STUDIO_THEMES[this.studio], cx, cy, cz, diag, perMetre, this.studioExposure ?? STUDIO_EXPOSURE[this.studio]);
+    const { c, diag } = this._rig.cur;
+    const small = Math.min(1, diag / perMetre / STUDIO_SMALL_M) ** 2;
+    const exposure = (this.studioExposure ?? STUDIO_EXPOSURE[this.studio]) * small;
+    this.renderer.setStudio(STUDIO_THEMES[this.studio], c[0], c[1], c[2], diag, perMetre, exposure);
+  }
+
+  /**
+   * Hide instances of the main scene (or of extra part `opts.arm`): selectors (an instance, a link, a part from the
+   * scene's `parts`, '@tool', '@arm', '*'), replacing what was hidden before; [] shows everything again. Hidden
+   * instances are neither drawn nor framed.
+   */
+  setHidden(selectors = [], opts = {}) {
+    if (this.dead || !this.scene) return;
+    const P = this._partOf(opts);
+    if (!P) return;
+    P.hideSel = [selectors ?? []].flat().filter((s) => typeof s === 'string');
+    if (P === this) this._showTool();
+    else this._showExtra(P);
+    this._afterShown();
+  }
+
+  /**
+   * How much of the selected instances is drawn, 0..1 (1 solid): a ghost, or a part fading in or out. `opts.ms`
+   * eases there; `opts.arm` an extra part. The raster tier dithers the coverage; the tracer draws an instance
+   * only from 0.5, so below that a ghost is cut away under it. An instance at 0 is not framed.
+   */
+  setOpacity(selectors, value, opts = {}) {
+    if (this.dead || !this.scene) return;
+    const P = this._partOf(opts);
+    if (!P) return;
+    const v = Math.max(0, Math.min(1, Number(value)));
+    if (!Number.isFinite(v)) return;
+    const names = [...this._selectAll(P, [selectors].flat())].map((i) => P.manifest.instances[i].name);
+    if (!names.length) return void console.warn(`[vcad-viewer] setOpacity: nothing matches ${JSON.stringify(selectors)}`);
+    const from = new Map(names.map((nm) => [nm, P.pageOp.get(nm) ?? 1]));
+    const set = (k) => {
+      for (const nm of names) {
+        const o = from.get(nm) + (v - from.get(nm)) * k;
+        if (o >= 0.999) P.pageOp.delete(nm);
+        else P.pageOp.set(nm, o);
+      }
+      if (P === this) this._pushOpacity();
+      else this._showExtra(P);
+    };
+    const key = `op:${P.id ?? 'main'}:${[selectors].flat().join(',')}`;
+    if (opts.ms > 0) {
+      this._fitSoft(opts.ms + 300);
+      this._fade(key, 0, 1, opts.ms, set);
+      const done = () => (this._fades.has(key) ? requestAnimationFrame(done) : this._afterShown());
+      requestAnimationFrame(done);
+    } else {
+      this._fades.delete(key);
+      set(1);
+      this._afterShown();
+    }
+  }
+
+  // After what is shown changed: the rig, the framing, the picture.
+  _afterShown() {
+    this._applyStudio();
+    this._applyStage();
+    this._fitSoft();
+    this._invalidate();
+  }
+
+  // `opts.arm` -> the main scene (this) or the extra part it names (null, warned, when there is none).
+  _partOf(opts) {
+    const id = opts?.arm;
+    return id == null || id === 'main' ? this : this._extra(id);
   }
 
   setStudio(theme) {
@@ -1307,6 +1519,7 @@ class Viewer {
     this._fitKick();
     this._showTool();
     this._applySlides();
+    this._applySeat();
     this._fitSoft();
     this._applyStudio();
     this._reach();
@@ -1336,6 +1549,7 @@ class Viewer {
       if (v !== this.kin.q[k]) this.kin.q[k] = this.renderer.setAngle(k, v);
     });
     if (this.explodeT) this._applyExplode();
+    if (this.place !== IDENT) this._pushMainAll();
     if (this.carry) {
       this._applyProps();
       this._fitSoft();
@@ -1353,18 +1567,119 @@ class Viewer {
     }
   }
 
-  setView(azimuthDeg, elevationDeg) {
+  /** The camera's direction, degrees. `opts.ms` eases there (the shorter way round); left out, at once. */
+  setView(azimuthDeg, elevationDeg, opts = {}) {
     if (this.dead || !this.view) return;
-    if (Number.isFinite(azimuthDeg)) this.view.azimuth = azimuthDeg;
-    if (Number.isFinite(elevationDeg)) this.view.elevation = elevationDeg;
+    const from = { azimuth: this.view.azimuth, elevation: this.view.elevation };
+    let az = Number.isFinite(azimuthDeg) ? azimuthDeg : from.azimuth;
+    const el = Number.isFinite(elevationDeg) ? elevationDeg : from.elevation;
+    if (opts?.ms > 0) {
+      az = from.azimuth + ((((az - from.azimuth + 180) % 360) + 360) % 360) - 180;
+      this._fade('view', 0, 1, opts.ms, (k) => {
+        this.view.azimuth = from.azimuth + (az - from.azimuth) * k;
+        this.view.elevation = from.elevation + (el - from.elevation) * k;
+        this._clampView();
+      });
+      return;
+    }
+    this._fades.delete('view');
+    this.view.azimuth = az;
+    this.view.elevation = el;
     this._clampView();
     this._invalidate();
+  }
+
+  /**
+   * A turntable: the view turns `degPerSec` about the vertical (negative: the other way); 0 or false stops it.
+   * Pauses as play() does (a hand on the canvas and 3 s after, a hidden tab, the canvas offscreen). Returns false
+   * under prefers-reduced-motion (nothing turns).
+   */
+  spin(degPerSec = 12) {
+    if (this.dead || !this.view) return false;
+    cancelAnimationFrame(this._spinRaf);
+    this.spinRate = Number(degPerSec) || 0;
+    if (!this.spinRate) return true;
+    if (this._reducedMotion()) return (this.spinRate = 0), false;
+    let last = performance.now();
+    const tick = () => {
+      if (this.dead || !this.spinRate) return;
+      this._spinRaf = requestAnimationFrame(tick);
+      const now = performance.now();
+      const dt = Math.min(0.1, (now - last) / 1000);
+      last = now;
+      if (this.pointer || this.hand || document.hidden || !this.onscreen || now < (this._spinPausedUntil ?? 0)) return;
+      this.view.azimuth += this.spinRate * dt;
+      this._clampView();
+      this._invalidate();
+    };
+    this._spinRaf = requestAnimationFrame(tick);
+    return true;
+  }
+
+  /**
+   * Frame a close-up: `target` is a selector or a list of them (instance, link, part, '@tool', '@arm', '*') on the
+   * main scene, `{ arm, select? }` (an extra part, all of it or what `select` names), `{ box: [lo, hi] }` (world
+   * mm), or `{ mount, arm?, r? }` (a sphere of `r` mm, default 60, round a mount). `null` goes back to the product
+   * fit. `opts.k` (0..1, default 1) blends the product fit and the close-up's, so the scroll can move between
+   * them; `opts.ms` eases k there instead; `opts.margin` is the close-up's own margin (default fitMargin).
+   * Switches the fit to 'product'.
+   */
+  setFocus(target, opts = {}) {
+    if (this.dead || !this.scene) return;
+    if (this.fit !== 'product') this.setFit('product');
+    const was = this.focus;
+    const k1 = target == null ? 0 : Math.max(0, Math.min(1, opts.k ?? 1));
+    const f = target == null ? was : { target, margin: opts.margin ?? null, k: was?.k ?? 0 };
+    if (!f) return;
+    if (target != null && was && JSON.stringify(was.target) !== JSON.stringify(target)) f.k = k1; // a new subject: no blend from the old one
+    this.focus = f;
+    const set = (k) => {
+      f.k = k;
+      if (k <= 0 && target == null && this.focus === f) this.focus = null;
+      this._fitSnap = true;
+    };
+    if (opts.ms > 0 && !this._reducedMotion()) {
+      const k0 = f.k;
+      this._fade('focus', 0, 1, opts.ms, (e) => set(k0 + (k1 - k0) * e));
+    } else {
+      this._fades.delete('focus');
+      set(k1);
+      this._fitKick();
+      this._invalidate();
+    }
+  }
+
+  // World points the close-up keeps in frame (see setFocus), or null when it names nothing.
+  _focusPoints(target) {
+    const pts = [];
+    const box = (M, b) => {
+      for (let c = 0; c < 8; c++) pts.push(apply(M, [b[c & 1][0], b[(c >> 1) & 1][1], b[(c >> 2) & 1][2]]));
+    };
+    if (target?.box) box(IDENT, target.box);
+    else if (target?.mount != null) {
+      const f = this.bodyMount(target.arm ?? target.body ?? 'main', target.mount);
+      const r = target.r ?? 60;
+      if (f) box(IDENT, [sub(f.position, [r, r, r]), add(f.position, [r, r, r])]);
+    } else {
+      const P = typeof target === 'object' && !Array.isArray(target) ? this._partOf(target) : this;
+      if (!P) return null;
+      const sel = typeof target === 'object' && !Array.isArray(target) ? (target.select ?? ['*']) : target;
+      const idx = [...this._selectAll(P, [sel].flat())];
+      const shown = idx.filter((i) => this._drawn(P, P.manifest.instances[i], i));
+      const T = P.kin.fk();
+      for (const i of shown.length ? shown : idx) {
+        const n = P.manifest.instances[i];
+        if (isSet(n)) continue;
+        box(P === this ? this._instancePose(n, i, T) : this._extraInstancePose(P, n, i, T), n.bounds);
+      }
+    }
+    return pts.length ? pts : null;
   }
 
   setJoint(name, degrees, opts = {}) {
     if (this.dead || !this.scene || !Number.isFinite(degrees)) return undefined;
     if (opts?.arm != null && opts.arm !== 'main') return this._setExtraJoint(opts.arm, name, degrees);
-    const joint = this.scene.manifest.joints.find((j) => j.name === name || j.name.split('_')[0] === name);
+    const joint = findJoint(this.scene.manifest, name);
     if (!joint && this._slide(name)) return this._setSlide(name, degrees);
     if (!joint) {
       console.warn(`[vcad-viewer] this scene has no joint "${name}"`);
@@ -1376,6 +1691,7 @@ class Viewer {
     const rad = this.renderer.setAngle(joint.link, degrees * DEG);
     this.kin.q[joint.link] = rad;
     if (this.explodeT) this._applyExplode();
+    if (this.place !== IDENT) this._pushMainAll();
     if (this.carry) {
       this._applyProps();
       this._fitSoft();
@@ -1394,7 +1710,7 @@ class Viewer {
       return { view: this.view ? [this.view.azimuth, this.view.elevation] : null, joints: this._armJoints(x), place: { position: x.place.t.slice(), rotation: x.place.r.slice() } };
     }
     const joints = {};
-    for (const j of this.scene.manifest.joints) joints[j.name.split('_')[0]] = (this.kin.q[j.link] ?? 0) / DEG;
+    for (const j of this.scene.manifest.joints) joints[shortName(this.scene.manifest, j)] = (this.kin.q[j.link] ?? 0) / DEG;
     for (const sl of this._slides()) if (this._slideShown(sl)) joints[sl.name] = this.slideQ.get(sl.name) ?? sl.value;
     return { view: this.view ? [this.view.azimuth, this.view.elevation] : null, joints };
   }
@@ -1433,13 +1749,19 @@ class Viewer {
   // Instance `i`'s own-frame offset from the sliding joints, or null (of extra arm `x` when given).
   _slideOffset(i, x = null) {
     const name = (x ?? this.scene).manifest.instances[i].name.split('#')[0];
-    let t = null;
+    let m = null;
     for (const sl of x ? (x.manifest.slides ?? []) : this._slides()) {
       const d = ((x ?? this).slideQ.get(sl.name) ?? sl.value) - sl.value;
       if (!d) continue;
-      for (const mv of sl.moves) if (mv.instance === name) t = add(t ?? [0, 0, 0], scale(mv.axis, d));
+      for (const mv of sl.moves) {
+        if (mv.instance !== name) continue;
+        // A turning move (`turn: true`): about `axis` through `origin` (rest frame), a degree per unit. Else a
+        // slide: `axis` mm per unit.
+        const step = mv.turn ? aboutAxis(norm(mv.axis), mv.origin ?? [0, 0, 0], d * DEG) : { r: IDENT.r, t: scale(mv.axis, d) };
+        m = m ? after(step, m) : step;
+      }
     }
-    return t ? { r: IDENT.r, t } : null;
+    return m;
   }
 
   _applySlides() {
@@ -1450,7 +1772,7 @@ class Viewer {
       const off = this._slideOffset(i);
       if (off) this._offsets.set(i, off);
       else this._offsets.delete(i);
-      this.renderer.setInstanceOffset(i, off ? rows12(off) : []);
+      this._pushMain(i);
     });
   }
 
@@ -1474,7 +1796,7 @@ class Viewer {
 
   // The primary arm as the arm-generic code sees it (an extra part has the same fields).
   _main() {
-    return { id: null, primary: true, manifest: this.scene.manifest, kin: this.kin, tool: this.tool, place: IDENT, slideQ: this.slideQ };
+    return { id: null, primary: true, manifest: this.scene.manifest, kin: this.kin, tool: this.tool, place: this.place, slideQ: this.slideQ };
   }
 
   // `opts.arm` -> the arm it names (null / 'main': the primary), or null with a warning.
@@ -1495,7 +1817,7 @@ class Viewer {
   // Arm `A`'s joints in degrees and its shown sliding joints, by short name.
   _armJoints(A, q = A.kin.q) {
     const out = {};
-    for (const j of A.manifest.joints) out[j.name.split('_')[0]] = q[j.link] / DEG;
+    for (const j of A.manifest.joints) out[shortName(A.manifest, j)] = q[j.link] / DEG;
     for (const sl of A.manifest.slides ?? []) {
       const shown = sl.moves.some((mv) => {
         const n = A.manifest.instances.find((x) => x.name.split('#')[0] === mv.instance);
@@ -1514,7 +1836,7 @@ class Viewer {
   _setExtraJoint(id, name, degrees) {
     const x = this._extra(id);
     if (!x) return undefined;
-    const joint = x.manifest.joints.find((j) => j.name === name || j.name.split('_')[0] === name);
+    const joint = findJoint(x.manifest, name);
     const sl = !joint && (x.manifest.slides ?? []).find((s) => s.name === name);
     if (!joint && !sl) return void console.warn(`[vcad-viewer] "${id}" has no joint "${name}"`);
     x.moveToken++;
@@ -1612,7 +1934,7 @@ class Viewer {
 
   _jointsOf(q) {
     const out = {};
-    for (const j of this.scene.manifest.joints) out[j.name.split('_')[0]] = q[j.link] / DEG;
+    for (const j of this.scene.manifest.joints) out[shortName(this.scene.manifest, j)] = q[j.link] / DEG;
     return out;
   }
 
@@ -1629,13 +1951,13 @@ class Viewer {
     const q0 = A.kin.q.slice();
     if (opts.from) {
       for (const j of A.manifest.joints) {
-        const v = opts.from[j.name.split('_')[0]] ?? opts.from[j.name];
+        const v = opts.from[shortName(A.manifest, j)] ?? opts.from[j.name];
         if (Number.isFinite(v)) q0[j.link] = A.kin.clamp(j.link, v * DEG);
       }
     }
     const r = this._solve(position, norm(opts.axis ?? [0, 0, -1]), q0, 400, A);
     const joints = {};
-    for (const j of A.manifest.joints) joints[j.name.split('_')[0]] = r.q[j.link] / DEG;
+    for (const j of A.manifest.joints) joints[shortName(A.manifest, j)] = r.q[j.link] / DEG;
     return { joints, error: r.error, tilt: r.tilt };
   }
 
@@ -1849,12 +2171,17 @@ class Viewer {
         slideQ: new Map(),
         moveToken: 0,
         toolToken: 0,
-        hidden: new Set(opts.hide ?? []), // instance names not drawn (say the base, inside a body it is mounted on)
+        hideSel: [opts.hide ?? []].flat(), // selectors not drawn (say the base, inside a body it is mounted on)
+        pageOp: new Map(), // instance name -> opacity (setOpacity)
+        _staticEx: new Map(), // instance -> its exploded translation (a jointless part's own explode)
+        explode: Array.isArray(opts.explode) ? opts.explode.slice() : null, // world mm it lifts by at explode t = 1
+        placeSpec: null, // the place asked for, re-resolved when the body it is mounted on moves
       };
       if (chunk) x.chunks.set(tool, chunk);
       for (const j of manifest.joints) x.kin.q[j.link] = x.kin.clamp(j.link, (j.value ?? 0) * DEG);
       this._jointsInto(x, opts.joints, x.kin.q);
       x.place = this._placeOf(opts, id) ?? IDENT;
+      x.placeSpec = opts.mount != null ? { mount: opts.mount, body: opts.body } : null;
       this._reach(x);
       if (this.carry?.arm === id) this._dropCarry();
       this.extras.delete(id);
@@ -1888,7 +2215,7 @@ class Viewer {
    */
   bodyMount(id, name) {
     if (this.dead || !this.scene) return null;
-    const x = id == null || id === 'main' ? { id: 'main', manifest: this.scene.manifest, place: IDENT } : this._extra(id);
+    const x = id == null || id === 'main' ? { id: 'main', manifest: this.scene.manifest, place: this.place } : this._extra(id);
     const m = x?.manifest.mounts?.[name];
     if (!m) return void (x && console.warn(`[vcad-viewer] "${id}" has no mount "${name}" (have: ${Object.keys(x.manifest.mounts ?? {}).join(', ')})`)) ?? null;
     const f = after(x.place, rigid(m.rotation, m.origin));
@@ -1899,7 +2226,7 @@ class Viewer {
   _jointsInto(x, joints, q) {
     for (const [name, v] of Object.entries(joints ?? {})) {
       if (!Number.isFinite(v)) continue;
-      const j = x.manifest.joints.find((jj) => jj.name === name || jj.name.split('_')[0] === name);
+      const j = findJoint(x.manifest, name);
       if (j) q[j.link] = x.kin.clamp(j.link, v * DEG);
       else {
         const sl = (x.manifest.slides ?? []).find((s) => s.name === name);
@@ -1929,39 +2256,70 @@ class Viewer {
    * lifted by `opts.lift` mm at the middle (an arc, so it swings over things), while the joints ease to
    * `opts.joints` (degrees by short name; for a mount the scene's suggested `pose` when omitted). Resolves true when
    * there, false when a later placeArm / moveTool / setJoint on that arm took over.
+   *
+   * `id` may be 'main': the main scene moves the same way (pointer grabbing is off while it stands anywhere but the
+   * origin). `opts.t` (0..1) sets the pose that share of the way along the path instead, at once, for the scroll:
+   * from `opts.from` (a place), else from where the part stood when the first `t` call came. A part placed on a
+   * mount stays on it: it follows when the body under it moves.
    */
   placeArm(id, place, opts = {}) {
-    const x = this._extra(id);
-    if (!x || this.dead) return Promise.resolve(false);
-    const to = this._placeOf(place, id);
+    if (this.dead || !this.scene) return Promise.resolve(false);
+    const P = this._partOf({ arm: id });
+    if (!P) return Promise.resolve(false);
+    const self = P === this ? 'main' : id;
+    const to = this._placeOf(place, self);
     if (!to) return void console.warn('[vcad-viewer] placeArm: no such place') ?? Promise.resolve(false);
-    const token = ++x.moveToken;
-    const q0 = x.kin.q.slice();
+    const scrub = Number.isFinite(opts.t);
+    if (scrub) {
+      if (opts.from) P._tFrom = this._placeOf(opts.from, self) ?? P._tFrom;
+      P._tFrom ??= P.place;
+    } else P._tFrom = null;
+    const token = ++P.moveToken;
+    const q0 = P.kin.q.slice();
     const q1 = q0.slice();
-    const s0 = new Map(x.slideQ);
-    const joints = opts.joints ?? (place.mount != null ? this.bodyMount(place.body ?? this._bodyWith(place.mount, id), place.mount)?.pose : null);
-    this._jointsInto(x, joints, q1);
-    const s1 = new Map(x.slideQ);
-    x.slideQ = new Map(s0);
-    const from = x.place;
+    const s0 = new Map(P.slideQ);
+    const joints = scrub ? null : (opts.joints ?? (place.mount != null ? this.bodyMount(place.body ?? this._bodyWith(place.mount, self), place.mount)?.pose : null));
+    this._jointsInto(P, joints, q1);
+    const s1 = new Map(P.slideQ);
+    P.slideQ = new Map(s0);
+    const from = scrub ? P._tFrom : P.place;
     const [qa, qb] = [quatOf(from.r), quatOf(to.r)];
     const lift = opts.lift ?? 0;
-    const ms = this._reducedMotion() || (typeof document !== 'undefined' && document.hidden) ? 0 : (opts.ms ?? 0);
+    const ms = scrub || this._reducedMotion() || (typeof document !== 'undefined' && document.hidden) ? 0 : (opts.ms ?? 0);
     const t0 = performance.now();
-    this._fitSoft(ms + 300);
-    // Whole while it travels; `opts.hide` (instance names) is hidden once it is there.
-    if (x.hidden.size) (x.hidden = new Set()), this._showExtra(x);
+    if (!scrub) this._fitSoft(ms + 300);
+    P.placeSpec = null; // off its mount while it travels
+    if (P !== this && 'explode' in opts) P.explode = Array.isArray(opts.explode) ? opts.explode.slice() : null;
+    // Whole while it travels; `opts.hide` (selectors) is hidden once it is there.
+    if (P !== this && P.hideSel.length && !scrub) (P.hideSel = []), this._showExtra(P);
+    const at = (e) => ({ r: rotOfQuat(slerp(qa, qb, e)), t: add(add(from.t, scale(sub(to.t, from.t), e)), [0, 0, lift * Math.sin(Math.PI * e)]) });
+    if (scrub) {
+      const tt = Math.max(0, Math.min(1, opts.t));
+      this._setPlace(P, tt >= 1 ? to : tt <= 0 ? from : at(tt));
+      if (tt >= 1 && place.mount != null) P.placeSpec = { mount: place.mount, body: place.body };
+      this._invalidate();
+      return Promise.resolve(true);
+    }
     return new Promise((resolve) => {
       const tick = () => {
-        if (token !== x.moveToken || this.dead || this.extras.get(id) !== x) return resolve(false);
+        if (token !== P.moveToken || this.dead || (P !== this && this.extras.get(id) !== P)) return resolve(false);
         const p = ms > 0 ? Math.min(1, (performance.now() - t0) / ms) : 1;
         const e = ease(p);
-        const t = add(add(from.t, scale(sub(to.t, from.t), e)), [0, 0, lift * Math.sin(Math.PI * e)]);
-        x.place = p >= 1 ? to : { r: rotOfQuat(slerp(qa, qb, e)), t };
-        for (const [k, v] of s1) x.slideQ.set(k, (s0.get(k) ?? v) + (v - (s0.get(k) ?? v)) * e);
-        this._setExtraAngles(x, q0.map((v, i) => v + (q1[i] - v) * e));
+        for (const [k, v] of s1) P.slideQ.set(k, (s0.get(k) ?? v) + (v - (s0.get(k) ?? v)) * e);
+        const q = q0.map((v, i) => v + (q1[i] - v) * e);
+        if (P === this) {
+          this._setPlace(P, p >= 1 ? to : at(e));
+          this._setAngles(q);
+          this._applySlides();
+          this._invalidate();
+        } else {
+          P.place = p >= 1 ? to : at(e);
+          this._setExtraAngles(P, q);
+          this._reattach(self);
+        }
         if (p < 1) return void requestAnimationFrame(tick);
-        if (opts.hide?.length) (x.hidden = new Set(opts.hide)), this._showExtra(x);
+        if (place.mount != null) P.placeSpec = { mount: place.mount, body: place.body };
+        if (P !== this && opts.hide?.length) (P.hideSel = [opts.hide].flat()), this._showExtra(P);
         this._applyStudio();
         this._applyStage();
         resolve(true);
@@ -1970,10 +2328,75 @@ class Viewer {
     });
   }
 
-  // The body that has mount `mount`: an extra body, else the primary scene when it has one.
+  /** placeArm, for a body (or 'main'): the same call, the name a page reads better. */
+  placeBody(id, place, opts = {}) {
+    return this.placeArm(id, place, opts);
+  }
+
+  // Part P (the main scene or an extra) stands at `place` now; what is mounted on it follows.
+  _setPlace(P, place) {
+    if (P === this) {
+      this.place = place;
+      if (place !== IDENT && this.hand) this.hand = null;
+      this._pushMainAll();
+      this._applyProps();
+    } else {
+      P.place = place;
+      this._poseExtra(P);
+    }
+    this._reattach(P === this ? 'main' : P.id);
+    this._fitKick();
+    this._invalidate();
+  }
+
+  // Every part placed on a mount of body `id` (and what is on those, in turn) back onto it, where it is now.
+  _reattach(id, depth = 0) {
+    if (depth > 8) return;
+    const on = (spec, self) => spec && (spec.body ?? this._bodyWith(spec.mount, self)) === id;
+    for (const x of this.extras.values()) {
+      if (!on(x.placeSpec, x.id)) continue;
+      const p = this._placeOf(x.placeSpec, x.id);
+      if (!p) continue;
+      x.place = p;
+      this._poseExtra(x);
+      this._reattach(x.id, depth + 1);
+    }
+    if (id !== 'main' && on(this.placeSpec, 'main')) {
+      const p = this._placeOf(this.placeSpec, 'main');
+      if (p) {
+        this.place = p;
+        this._pushMainAll();
+      }
+    }
+  }
+
+  /**
+   * Add or replace mounts on the main scene or an extra part, without re-baking it: `{ "<name>": { origin: [x, y, z]
+   * mm, rotation: 3 rows, pose? } }`, as a scene's own `mounts`. For 'main' they belong to the scene loaded now (or
+   * `opts.scene`, a scene.json URL) and come back whenever that scene is loaded again.
+   */
+  addMounts(id, mounts, opts = {}) {
+    if (this.dead || !this.scene) return false;
+    if (id == null || id === 'main') {
+      const key = new URL(opts.scene ?? this.sceneUrl, document.baseURI).href;
+      this._mountsFor.set(key, { ...(this._mountsFor.get(key) ?? {}), ...mounts });
+      if (key !== new URL(this.sceneUrl, document.baseURI).href) return true;
+      this.scene.manifest.mounts = { ...(this.scene.manifest.mounts ?? {}), ...mounts };
+      this._reattach('main');
+      return true;
+    }
+    const x = this._extra(id);
+    if (!x) return false;
+    x.manifest.mounts = { ...(x.manifest.mounts ?? {}), ...mounts };
+    this._reattach(id);
+    return true;
+  }
+
+  // The body that has mount `mount`: an extra body (else any extra part), else the primary scene when it has one.
   _bodyWith(mount, self) {
-    const b = [...this.extras.values()].find((x) => x.kind === 'body' && x.id !== self && mount in (x.manifest.mounts ?? {}));
-    return b?.id ?? (mount in (this.scene.manifest.mounts ?? {}) ? 'main' : undefined);
+    const xs = [...this.extras.values()].filter((x) => x.id !== self && mount in (x.manifest.mounts ?? {}));
+    const b = xs.find((x) => x.kind === 'body') ?? xs[0];
+    return b?.id ?? (self !== 'main' && mount in (this.scene.manifest.mounts ?? {}) ? 'main' : undefined);
   }
 
   async _setExtraTool(armId, id) {
@@ -2007,7 +2430,7 @@ class Viewer {
     for (const x of this.extras.values()) {
       const T = x.kin.fk();
       x.manifest.instances.forEach((n, i) => {
-        if (isSet(n) || x.hidden.has(n.name.split('#')[0]) || (n.tool !== undefined && n.tool !== (x.tool ?? null))) return;
+        if (!this._counts(x, n, i)) return;
         const M = this._extraInstancePose(x, n, i, T);
         for (let c = 0; c < 8; c++) pts.push(apply(M, [n.bounds[c & 1][0], n.bounds[(c >> 1) & 1][1], n.bounds[(c >> 2) & 1][2]]));
       });
@@ -2109,7 +2532,7 @@ class Viewer {
   _reachCentre() {
     const c = this.reachState?.opts?.center ?? 'J2';
     if (Array.isArray(c)) return c;
-    const j = this.scene.manifest.joints.find((x) => x.name === c || x.name.split('_')[0] === c);
+    const j = findJoint(this.scene.manifest, c);
     if (!j) return [0, 0, 0];
     return apply(this.kin.fk()[j.link], this.kin.links[j.link].origin);
   }
@@ -2310,6 +2733,7 @@ class Viewer {
   _applyExplode() {
     const k = this.kin;
     if (!k || !this.renderer) return;
+    this._applyStaticExplode();
     const t = this.explodeT;
     const was = k.slides.some((v) => v[0] || v[1] || v[2]) || this._cans?.some((c) => c.s);
     if (!t && !was) return;
@@ -2325,10 +2749,39 @@ class Viewer {
       const m = { r: IDENT.r, t: scale(c.dir, c.s * t) };
       if (t) this._offsets.set(c.i, m);
       else this._offsets.delete(c.i);
-      this.renderer.setInstanceOffset(c.i, t ? rows12(m) : []);
+      this._pushMain(c.i);
     }
     this._cans = plan.cans.map((c) => ({ ...c, s: c.s * t }));
     if (this.props?.length) this._applyStage();
+  }
+
+  // The scenes' own `explode` offsets (instance or part -> [dx, dy, dz] mm at t = 1, in its link's rest frame), and
+  // each extra part's lift (`explode` on addArm / addBody / placeArm, world mm at t = 1), at the current t.
+  _applyStaticExplode() {
+    const t = this.explodeT;
+    const plan = (P) => {
+      const out = new Map();
+      const ex = P.manifest.explode;
+      if (t && ex) {
+        for (const [sel, v] of Object.entries(ex)) {
+          if (!Array.isArray(v)) continue;
+          for (const i of this._select(P, sel)) out.set(i, scale(v, t));
+        }
+      }
+      return out;
+    };
+    const was = this._staticEx;
+    this._staticEx = plan(this);
+    for (const i of new Set([...was.keys(), ...this._staticEx.keys()])) this._pushMain(i);
+    for (const x of this.extras.values()) {
+      const before = x._staticEx.size || x._exLifted;
+      x._staticEx = plan(x);
+      x._exLifted = !!(x.explode && t);
+      if (before || x._staticEx.size || x._exLifted) {
+        this._poseExtra(x);
+        this._reattach(x.id);
+      }
+    }
   }
 
   // The exploded view at t = 1, posed as the arm is now: per link the direction it slides (world, away from its
@@ -2402,11 +2855,15 @@ class Viewer {
    * The actuators the page can label: the scene's `actuators` (name, joint, model) when it lists them, else one
    * per joint, named by the joint's short name, with `model` null.
    */
-  getParts() {
-    const m = this.scene?.manifest;
+  getParts(opts = {}) {
+    if (this.dead || !this.scene) return [];
+    const P = this._partOf(opts);
+    const m = P?.manifest;
     if (!m) return [];
+    if (Array.isArray(m.parts)) return m.parts.map((p) => ({ name: p.name, joint: null, model: p.model ?? null, label: p.label ?? p.name }));
+    if (P !== this) return m.joints.map((j) => ({ name: shortName(m, j), joint: j.name, model: null }));
     if (Array.isArray(m.actuators)) return m.actuators.map((a) => ({ name: a.name, joint: a.joint ?? null, model: a.model ?? null }));
-    return m.joints.map((j) => ({ name: j.name.split('_')[0], joint: j.name, model: null }));
+    return m.joints.map((j) => ({ name: shortName(m, j), joint: j.name, model: null }));
   }
 
   // A world point for `name`, and a radius (mm) when it is a motor can: an actuator (its can when the scene
@@ -2444,7 +2901,7 @@ class Viewer {
       }
       return { p: scale(add(lo, hi), 0.5), r };
     }
-    if (joint) return { p: apply(T[joint.link], k.links[joint.link].origin), r: 0 };
+    if (joint) return { p: apply(after(this.place, T[joint.link]), k.links[joint.link].origin), r: 0 };
     return null;
   }
 
@@ -2454,9 +2911,9 @@ class Viewer {
    * from getParts() (its can when the scene bakes one, else its joint's axis), a joint ('J2'), an instance or a
    * link. Null if there is no such part or it is behind the eye. Follows the pose, the explode and the camera.
    */
-  partScreen(name) {
+  partScreen(name, opts = {}) {
     if (this.dead || !this.scene || !this.cam) return null;
-    const q = this._partPoint(name);
+    const q = this._partPointAny(name, opts);
     const c = q && this._project(q.p);
     if (!c) return null;
     const e = q.r ? this._project(add(q.p, scale(this.cam.u, q.r))) : null;
@@ -2464,17 +2921,45 @@ class Viewer {
   }
 
   /** How far part `name` is from the eye along the view, mm (smaller is nearer), or null. For label priority. */
-  partDepth(name) {
+  partDepth(name, opts = {}) {
     if (this.dead || !this.scene || !this.cam) return null;
-    const q = this._partPoint(name);
+    const q = this._partPointAny(name, opts);
     return q ? dot(sub(q.p, this.cam.eye), this.cam.f) : null;
+  }
+
+  // _partPoint for any part: the main scene's (its actuators, joints, instances, links, or the scene's `parts`), or
+  // an extra's (`opts.arm`: its parts, instances, links, or a joint on its axis).
+  _partPointAny(name, opts = {}) {
+    const P = this._partOf(opts);
+    if (!P) return null;
+    const box = (pairs, pose) => {
+      const lo = [Infinity, Infinity, Infinity];
+      const hi = [-Infinity, -Infinity, -Infinity];
+      for (const [n, i] of pairs) {
+        const M = pose(n, i);
+        for (let c = 0; c < 8; c++) {
+          const p = apply(M, [n.bounds[c & 1][0], n.bounds[(c >> 1) & 1][1], n.bounds[(c >> 2) & 1][2]]);
+          for (let q = 0; q < 3; q++) (lo[q] = Math.min(lo[q], p[q])), (hi[q] = Math.max(hi[q], p[q]));
+        }
+      }
+      return { p: scale(add(lo, hi), 0.5), r: 0 };
+    };
+    const inParts = (P.manifest.parts ?? []).some((p) => p.name === name);
+    if (P === this && !inParts) return this._partPoint(name);
+    const T = P.kin.fk();
+    const pairs = this._select(P, name).map((i) => [P.manifest.instances[i], i]).filter(([n, i]) => this._drawn(P, n, i));
+    const pose = P === this ? (n, i) => this._instancePose(n, i, T) : (n, i) => this._extraInstancePose(P, n, i, T);
+    if (pairs.length) return box(pairs, pose);
+    const j = findJoint(P.manifest, name);
+    if (j && P !== this) return { p: apply(after(P.place, T[j.link]), P.kin.links[j.link].origin), r: 0 };
+    return null;
   }
 
   // An instance's world pose: its link's (exploded) pose after its own offset.
   _instancePose(n, i, T = this.kin.fk()) {
     const L = n.link == null ? IDENT : T[n.link];
-    const off = this._offsets.get(i);
-    return off ? after(L, off) : L;
+    const off = this._mainOff(i);
+    return after(this.place, off ? after(L, off) : L);
   }
 
   _toolInstances(id) {
@@ -2540,11 +3025,12 @@ class Viewer {
         const slide = this._slideOffset(i);
         const off = slide ? after(swap, slide) : swap;
         this._offsets.set(i, off);
-        this.renderer.setInstanceOffset(i, rows12(off));
-        this.renderer.setInstanceOpacity(i, opacity);
+        this._pushMain(i);
+        this._swapOp.set(i, opacity);
       }
+      this._pushOpacity();
     };
-    const show = (insts, on) => insts.forEach((i) => this.renderer.setVisible(i, on));
+    const show = (insts, on) => insts.forEach((i) => this.renderer.setVisible(i, on && !this._hideIdx.has(i)));
     const run = (dur, f) => new Promise((resolve) => {
       const t0 = performance.now();
       const tick = () => {
@@ -2582,6 +3068,73 @@ class Viewer {
     return true;
   }
 
+  /**
+   * The shown tool off its seat, set straight from scroll: `t` 0 is seated, 1 is off the wrist (backed off along
+   * its axis by about its own length and turned -45° about it, as swapTool takes a tool off). Between, it seats as
+   * a lens mount does: in along the axis (1 → 0.5), then the turn (0.5 → 0). Stays set across tool changes.
+   */
+  setToolSeat(t) {
+    if (this.dead || !this.scene) return;
+    t = Math.max(0, Math.min(1, Number(t) || 0));
+    if (t === this.seatT) return;
+    this.seatToken = (this.seatToken ?? 0) + 1;
+    this.seatT = t;
+    this._applySeat();
+    this._fitKick();
+    this._invalidate();
+  }
+
+  /** setToolSeat eased from `from` (default where it is) to `to` (default 0, seated) over `ms`. Resolves true there. */
+  seatTool({ from, to = 0, ms = SWAP_MS } = {}) {
+    if (this.dead || !this.scene) return Promise.resolve(false);
+    const a = Number.isFinite(from) ? from : this.seatT;
+    const token = (this.seatToken = (this.seatToken ?? 0) + 1);
+    const dur = this._reducedMotion() || document.hidden ? 0 : ms;
+    const t0 = performance.now();
+    this._fitSoft(dur + 300);
+    return new Promise((resolve) => {
+      const tick = () => {
+        if (this.dead || token !== this.seatToken) return resolve(false);
+        const p = dur > 0 ? Math.min(1, (performance.now() - t0) / dur) : 1;
+        this.seatT = a + (to - a) * p; // each half eases on its own (see _applySeat)
+        this._applySeat();
+        this._fitKick();
+        this._invalidate();
+        if (p >= 1) resolve(true);
+        else requestAnimationFrame(tick);
+      };
+      tick();
+    });
+  }
+
+  // The tool's mount axis: its origin and the direction out of the flange (rest frame), and a tool's length along it.
+  _mountAxis() {
+    const M = this.kin.mount;
+    const o = M.origin;
+    const dir = norm([-M.rotation[0][2], -M.rotation[1][2], -M.rotation[2][2]]);
+    const length = (insts) => Math.max(20, ...insts.flatMap((i) => {
+      const b = this.scene.manifest.instances[i].bounds;
+      return [0, 1, 2, 3, 4, 5, 6, 7].map((c) => dot(sub([b[c & 1][0], b[(c >> 1) & 1][1], b[(c >> 2) & 1][2]], o), dir));
+    }));
+    return { o, dir, length };
+  }
+
+  _applySeat() {
+    if (!this.renderer || !this.scene || !this.kin) return;
+    const was = [...this._seatOff.keys()];
+    this._seatOff.clear();
+    const t = this.seatT;
+    if (t > 0 && this.kin.mount && this.tool != null) {
+      const insts = this._toolInstances(this.tool);
+      const { o, dir, length } = this._mountAxis();
+      const back = SWAP_BACK * 2 * length(insts) * ease(Math.max(0, t - 0.5) * 2);
+      const m = aboutAxis(dir, o, -SWAP_TWIST * ease(Math.min(1, t * 2)));
+      const off = { r: m.r, t: add(m.t, scale(dir, back)) };
+      for (const i of insts) this._seatOff.set(i, off);
+    }
+    for (const i of new Set([...was, ...this._seatOff.keys()])) this._pushMain(i);
+  }
+
   _cancelSwap() {
     if (!this.swapping) return;
     this.swapToken++;
@@ -2595,11 +3148,12 @@ class Viewer {
     if (!sw || !this.renderer || !this.scene) return;
     for (const i of sw.touched) {
       this._offsets.delete(i);
-      this.renderer.setInstanceOffset(i, []);
-      this.renderer.setInstanceOpacity(i, 1);
+      this._swapOp.delete(i);
+      this._pushMain(i);
     }
     this._showTool();
     this._applySlides();
+    this._applySeat(); // the new tool off its seat, as setToolSeat left it
     this._fitKick();
     this._invalidate();
   }
@@ -2668,14 +3222,23 @@ class Viewer {
   // Whether the tracer may take over at rest: not while the raster-only set dressing is out.
   _tracing() {
     // Props are raster only too: a placed or carried one would vanish under the tracer.
-    return this.trace && !(this.bench?.k > 0 || this.scaleRef || this.reachState?.k > 0 || this.propAt.size || this.carry);
+    return this.trace && !(this.bench?.k > 0 || this.scaleRef || this.reachState?.k > 0 || this.propAt.size || this.carry || this._ghosted());
+  }
+
+  // A part drawn see-through (setOpacity between 0 and 1): the tracer has no partial coverage, so it would cut the
+  // ghost away when the picture settles. The raster tier keeps the picture while one is out.
+  _ghosted() {
+    const part = (m) => [...m.values()].some((o) => o > 0.02 && o < 0.98);
+    return part(this.pageOp) || [...this.extras.values()].some((x) => part(x.pageOp));
   }
 
   // ---- motion
 
   play(name = 'showcase') {
     if (this.dead || !this.scene) return false;
-    const poses = MOTIONS[name];
+    // A list of poses, the scene's own `motions`, or a built-in one.
+    const poses = Array.isArray(name) ? name : (this.scene.manifest.motions?.[name] ?? MOTIONS[name]);
+    if (Array.isArray(name)) name = 'custom';
     if (!poses) return console.warn(`[vcad-viewer] no motion "${name}"`), false;
     if (typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
     this.player = { name, poses, k: 0, from: null, to: null, t0: 0, dur: 0, holdUntil: performance.now() + HOLD_MS, pausedUntil: 0, settling: true };
@@ -2688,6 +3251,48 @@ class Viewer {
     cancelAnimationFrame(this._playRaf);
   }
 
+  /**
+   * Several joints at once: `joints` degrees by name (full or short; a sliding joint in its own unit), eased over
+   * `opts.ms` (0, the default: at once) for the main scene or extra arm `opts.arm`. Stops the motion loop for the
+   * main scene. Resolves true when there, false when a later setPose / setJoint / placeArm on it took over.
+   */
+  setPose(joints, opts = {}) {
+    if (this.dead || !this.scene) return Promise.resolve(false);
+    const P = this._partOf(opts);
+    if (!P) return Promise.resolve(false);
+    for (const name of Object.keys(joints ?? {})) {
+      if (!findJoint(P.manifest, name) && !(P.manifest.slides ?? []).some((sl) => sl.name === name)) console.warn(`[vcad-viewer] no joint "${name}"`);
+    }
+    if (P === this) this.stop();
+    const token = ++P.moveToken;
+    const q0 = P.kin.q.slice();
+    const q1 = q0.slice();
+    const s0 = new Map(P.slideQ);
+    this._jointsInto(P, joints, q1);
+    const s1 = new Map(P.slideQ);
+    P.slideQ = new Map(s0);
+    const ms = this._reducedMotion() || document.hidden ? 0 : (opts.ms ?? 0);
+    const t0 = performance.now();
+    if (ms) this._fitSoft(ms + 300);
+    return new Promise((resolve) => {
+      const tick = () => {
+        if (token !== P.moveToken || this.dead || (P !== this && this.extras.get(P.id) !== P)) return resolve(false);
+        const p = ms > 0 ? Math.min(1, (performance.now() - t0) / ms) : 1;
+        const e = ease(p);
+        for (const [k, v] of s1) P.slideQ.set(k, (s0.get(k) ?? v) + (v - (s0.get(k) ?? v)) * e);
+        const q = q0.map((v, i) => v + (q1[i] - v) * e);
+        if (P === this) {
+          this._setAngles(q);
+          this._applySlides();
+          this._invalidate();
+        } else this._setExtraAngles(P, q);
+        if (p >= 1) resolve(true);
+        else requestAnimationFrame(tick);
+      };
+      tick();
+    });
+  }
+
   // The pose `poses[k]` as absolute angles: offsets from the baked pose, by joint-name prefix.
   // Offsets are pulled back toward the baked pose until the tool stays well inside the frame,
   // whatever the canvas shape or the scene's camera.
@@ -2697,10 +3302,10 @@ class Viewer {
       const q = this.kin.q.slice();
       for (const j of this.scene.manifest.joints) {
         if (j.link === this.kin.mount?.link) continue;
-        const short = j.name.split('_')[0];
+        const short = shortName(this.scene.manifest, j);
         q[j.link] = this.kin.clamp(j.link, this.kin.home[j.link] + k * (pose[short] ?? 0) * DEG);
       }
-      if (this.fit === 'product' || this._inFrame(q)) return q;
+      if (this.fit === 'product' || !this.kin.mount || this._inFrame(q)) return q;
     }
     return null;
   }
@@ -2853,7 +3458,7 @@ class Viewer {
     const qs = [this.kin.q];
     // Mid-swap, both tools (the outgoing one backing off) count.
     const swapped = this.swapping?.touched;
-    const shown = m.instances.filter((n, i) => !isSet(n) && (n.tool === undefined || n.tool === (this.tool ?? null) || swapped?.has(i)));
+    const shown = m.instances.filter((n, i) => this._counts(this, n, i) || (swapped?.has(i) && !this._hideIdx.has(i)));
     const pts = [];
     for (const q of qs) {
       const T = this.kin.fk(q);
@@ -2947,9 +3552,23 @@ class Viewer {
   _lockedFit(f, r, u, tan, aspect) {
     let pts = this._productPoints();
     const lock = this.fitLock;
-    if (lock?.refs) for (const ref of lock.refs.values()) pts = pts.concat(this._refPoints(ref));
-    const goal = this._fitPoints(pts, f, r, u, tan, aspect);
-    if (lock?.mmPerPx) goal.d = Math.max(goal.d, (lock.mmPerPx * this.canvas.clientHeight) / (2 * tan));
+    const focus = this.focus;
+    // Fully in a close-up, true scale stands aside (it would hold the camera back at the arm's size).
+    if (lock?.refs && !(focus?.k >= 1)) for (const ref of lock.refs.values()) pts = pts.concat(this._refPoints(ref));
+    const goal = pts.length ? this._fitPoints(pts, f, r, u, tan, aspect) : { target: this.scene.manifest.camera.target, d: this.scene.manifest.camera.distance };
+    if (lock?.mmPerPx && !(focus?.k >= 1)) goal.d = Math.max(goal.d, (lock.mmPerPx * this.canvas.clientHeight) / (2 * tan));
+    if (focus?.k > 0) {
+      const fp = this._focusPoints(focus.target);
+      if (fp) {
+        const m = this.fitMargin;
+        if (focus.margin != null) this.fitMargin = focus.margin;
+        const near = this._fitPoints(fp, f, r, u, tan, aspect);
+        this.fitMargin = m;
+        // Blend the distance in log space, so the zoom reads even (a close-up is many times nearer).
+        const k = focus.k;
+        return { target: add(goal.target, scale(sub(near.target, goal.target), k)), d: Math.exp(Math.log(goal.d) + (Math.log(near.d) - Math.log(goal.d)) * k) };
+      }
+    }
     return goal;
   }
 
@@ -3071,7 +3690,7 @@ class Viewer {
   }
 
   _hitsTool(clientX, clientY) {
-    if (!this.grabbable || !this.cam || !this.kin?.mount || this.explodeT > 0 || this.swapping) return false;
+    if (!this.grabbable || !this.cam || !this.kin?.mount || this.explodeT > 0 || this.swapping || this.place !== IDENT) return false;
     const t = this.kin.tool();
     const s = t && this._project(t.p);
     if (!s) return false;
@@ -3156,6 +3775,7 @@ class Viewer {
     if (!this.pointer || this.pointer.id !== e.pointerId) return;
     this.pointer = null;
     if (this.dead) return;
+    this._spinPausedUntil = performance.now() + RESUME_MS;
     this.canvas.style.cursor = 'grab';
     this.lastChange = performance.now();
     this._kick();
@@ -3476,13 +4096,20 @@ export async function createViewer(canvas, opts = {}) {
     setFinish: (material, value, colorway) => v.setFinish(material, value, colorway),
     getFinish: (material) => v.getFinish(material),
     setTool: (id, opts) => v.setTool(id, opts),
+    setHidden: (selectors, opts) => v.setHidden(selectors, opts),
+    setToolSeat: (t) => v.setToolSeat(t),
+    setFocus: (target, opts) => v.setFocus(target, opts),
+    spin: (degPerSec) => v.spin(degPerSec),
+    seatTool: (opts) => v.seatTool(opts),
+    setOpacity: (selectors, value, opts) => v.setOpacity(selectors, value, opts),
     loadScene: (url) => v.loadScene(url),
-    setView: (az, el) => v.setView(az, el),
+    setView: (az, el, opts) => v.setView(az, el, opts),
     setJoint: (name, degrees, opts) => v.setJoint(name, degrees, opts),
     setFit: (mode) => v.setFit(mode),
     setFitInset: (inset) => v.setFitInset(inset),
     getPose: (opts) => v.getPose(opts),
     play: (name) => v.play(name),
+    setPose: (joints, opts) => v.setPose(joints, opts),
     setStudio: (theme) => v.setStudio(theme),
     toolScreen: () => v.toolScreen(),
     setBench: (on, opts) => v.setBench(on, opts),
@@ -3491,9 +4118,9 @@ export async function createViewer(canvas, opts = {}) {
     setFitScale: (value, scenes) => v.setFitScale(value, scenes),
     getFitScale: () => v.getFitScale(),
     setExplode: (t) => v.setExplode(t),
-    getParts: () => v.getParts(),
-    partScreen: (name) => v.partScreen(name),
-    partDepth: (name) => v.partDepth(name),
+    getParts: (opts) => v.getParts(opts),
+    partScreen: (name, opts) => v.partScreen(name, opts),
+    partDepth: (name, opts) => v.partDepth(name, opts),
     swapTool: (id, opts) => v.swapTool(id, opts),
     toolPose: (opts) => v.toolPose(opts),
     addArm: (id, url, opts) => v.addArm(id, url, opts),
@@ -3501,6 +4128,8 @@ export async function createViewer(canvas, opts = {}) {
     removeArm: (id) => v.removeArm(id),
     getArms: () => v.getArms(),
     placeArm: (id, place, opts) => v.placeArm(id, place, opts),
+    placeBody: (id, place, opts) => v.placeBody(id, place, opts),
+    addMounts: (id, mounts, opts) => v.addMounts(id, mounts, opts),
     bodyMount: (id, name) => v.bodyMount(id, name),
     solveTool: (position, opts) => v.solveTool(position, opts),
     moveTool: (position, opts) => v.moveTool(position, opts),
