@@ -30,28 +30,35 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | | |
 |---|---|
 | `supported(): Promise<boolean>` | True only if WebGPU is there *and* an adapter and a device come up *and* the tracer's pipeline builds on it. The first call on a machine compiles the shader; call it early. |
-| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, fit?, fitMargin?, studio?, studioExposure?, hdr?, raster?, trace?, denoise? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `studioExposure` (default `0.3` dark, `0.5` light) scales the studio's panels; `1` is the Blender match, which presses a white colourway flat and greys a black one. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). `raster` (default `true`): draw every frame with the raster tier, moving or still; `false` traces them all. `trace` (default `false`): with the raster tier, have the tracer take over at rest (below). `denoise` (default `true`): denoise traced frames. `fit` (default `'scene'`): `'product'` frames the arm and its shown tool, posed as they are now, as large as the canvas allows whatever its shape: it refits as joints, the view, the tool or the canvas change, easing there (backing off fast, closing in slowly) so posing never pumps the camera, `fitMargin` (default `0.06`) of the frame clear on each side; `'scene'` keeps the scene's camera, backing off on a canvas narrower than the scene's aspect. Rejects if WebGPU, the device or the scene fails. |
+| `createViewer(canvas, { scene, colorway?, tool?, orbit?, grab?, fit?, fitMargin?, studio?, studioExposure?, hdr?, raster?, trace?, denoise? }): Promise<Viewer>` | `scene` is the URL of a `scene.json`. `studio`: `'dark'` or `'light'` for the studio look (below); omitted, the scene's own `look`. `studioExposure` (default `0.3` dark, `0.5` light) scales the studio's panels; `1` is the Blender match, which presses a white colourway flat and greys a black one. The rig is sized in product diagonals at fixed watts, so a product under 0.6 m across is given proportionally less exposure: a 64 mm board lights as an arm does, not blown white. `hdr` (default `'auto'`): on a display that reports `(dynamic-range: high)`, an extended-range canvas whose highlights reach past SDR white (headroom 2); `false` keeps SDR, a number sets the headroom. `orbit` (default `true`): pointer or touch drag orbits about the scene's target, clamped in elevation; no zoom, no pan. `grab` (default `false`): a press within 56 CSS px of the tool picks it up, and dragging moves the arm after it (IK, below). `raster` (default `true`): draw every frame with the raster tier, moving or still; `false` traces them all. `trace` (default `false`): with the raster tier, have the tracer take over at rest (below). `denoise` (default `true`): denoise traced frames. `fit` (default `'scene'`): `'product'` frames the arm and its shown tool, posed as they are now, as large as the canvas allows whatever its shape: it refits as joints, the view, the tool or the canvas change, easing there (backing off fast, closing in slowly) so posing never pumps the camera, `fitMargin` (default `0.06`) of the frame clear on each side; `'scene'` keeps the scene's camera, backing off on a canvas narrower than the scene's aspect. Rejects if WebGPU, the device or the scene fails. |
 | `viewer.setColorway(id)` | One of the scene's `colorways`. |
 | `viewer.setVariant(id)` | One of the scene's `variants` (or `null`): a comparison material table baked beside each colourway as `<colourway>~<id>`, drawn in its place while set; a colourway without that variant draws as itself. Also taken from `opts.variant`, or the page's `?variant=` when that is absent. |
 | `viewer.setFinish(material, value, colorway?)` | A material's surface finish in the raster tier, live: positive a moulded grain (`1` full), negative turned (`-1` full: the highlight drawn out across grooves round the nearest joint axis), `0` smooth, clamped to ±2. Sets `colorway` (an id or a list), or every colourway when left out; returns the shown colourway's finish. `viewer.getFinish(material)` reads it. The tracer ignores finishes. |
 | `viewer.setTool(id \| null, { arm? })` | One of the scene's `tools`, or `null` for the bare flange. The tool's chunk is fetched the first time it is asked for; the arm is not refetched. `arm`: an extra arm's id (below). |
 | `viewer.loadScene(url): Promise<boolean>` | Swap the scene, keep the camera (and the colourway and tool, where the new scene has them). Never rejects: `false` plus a non-fatal `error` event if the scene could not be loaded, and the old one stays up. |
 | `viewer.setStudio('dark' \| 'light' \| null)` | Switch the studio look, or `null` for the scene's own. |
-| `viewer.setView(azimuthDeg, elevationDeg)` | Elevation is clamped to the scene's range. |
-| `viewer.setJoint(name, degrees, { arm? })` | Clamped to the joint's range in the manifest. `name` is the joint's full name (`J2_sho_pitch`) or its prefix (`J2`). A sliding joint (`slides` in `scene.json`, the gryp's `'jaw'`) by its name, in its own unit (mm). |
-| `viewer.getPose({ arm? })` | `{ view: [azimuth, elevation], joints: { J1: deg, … } }`: the camera's direction and each joint's angle (degrees, keyed by the short name `setJoint` takes), read live, so mid-motion too. For an extra arm also `place: { position, rotation }`, its base frame. |
+| `viewer.setView(azimuthDeg, elevationDeg, { ms? })` | Elevation is clamped to the scene's range. `ms` eases there, the shorter way round. |
+| `viewer.spin(degPerSec)` | A turntable: the view turns about the product at that rate (`0` stops it). Pauses while a pointer is down, for 3 s after, in a hidden tab and offscreen; off under `prefers-reduced-motion`. |
+| `viewer.setFocus(target \| null, { k?, ms?, margin? })` | A close-up in the 'product' fit. `target`: a selector or a list of them on the main scene (an instance, a link, a part from the scene's `parts`, `'@tool'`, `'@arm'`, `'*'`), `{ arm, select? }` (an extra part, all of it or what `select` names), `{ box: [lo, hi] }` mm, or `{ mount, arm?, r? }` (a sphere of `r` mm, default 60, round a mount). `k` 0..1 blends the product fit and the close-up (straight from scroll); `ms` eases `k` to 1 instead; `margin` the close-up's own `fitMargin` (`0.1` reads as a close-up). `null` goes back to the product fit. Fully in a close-up, `setFitScale` stands aside. |
+| `viewer.setHidden(selectors, { arm? })` | Hide instances (selectors as `setFocus`), replacing what was hidden before; `[]` shows everything. Hidden instances are neither drawn nor framed, in both tiers. `['@arm']` leaves the tool alone on the page; `['head'], { arm: 'rose' }` takes a body's part away. |
+| `viewer.setOpacity(selectors, value, { arm?, ms? })` | 0..1 per instance: a part fading in or out, or a ghost. The raster tier dithers coverage (a solid-looking see-through at 0.2); the tracer draws an instance only from 0.5, so below that a ghost is a cut-away there. An instance under 0.02 is not framed, so `setOpacity('@arm', 0)` frames the tool alone and the fit eases out as the arm comes back. |
+| `viewer.setToolSeat(t)` | `t` 0..1, the swap's motion held on the mounted tool, straight from scroll: `0` seated; to `0.5` it turns −45° about its axis; to `1` it also backs off along it. A tool page opens on `1` with the arm at opacity 0 and scrolls both home. |
+| `viewer.seatTool({ from?, to = 0, ms = 1400 }): Promise<boolean>` | `setToolSeat` eased from `from` (default where it is) to `to`. |
+| `viewer.setJoint(name, degrees, { arm? })` | Clamped to the joint's range in the manifest. `name` is the joint's full name (`J2_sho_pitch`, `FL_knee`) or its prefix (`J2`) where no other joint shares it. A sliding joint (`slides` in `scene.json`, the gryp's `'jaw'`) by its name, in its own unit (mm). |
+| `viewer.setPose(joints, { ms?, arm? }): Promise<boolean>` | Several joints at once (degrees by name, sliding joints in their unit), eased over `ms` (0: at once, for scroll). Stops the motion loop. `false` if a later `setPose` / `setJoint` / `placeArm` took over. |
+| `viewer.getPose({ arm? })` | `{ view: [azimuth, elevation], joints: { J1: deg, … } }`: the camera's direction and each joint's angle (degrees, keyed by the short name `setJoint` takes, the full name where the prefix is shared), read live, so mid-motion too. For an extra arm also `place: { position, rotation }`, its base frame. |
 | `viewer.setFit(mode)` | `'product'` or `'scene'`, as the `fit` option. |
 | `viewer.setFitInset({ left, right })` | CSS px at the canvas's sides the 'product' fit keeps the arm out of, for page text over a full-bleed canvas: the arm is framed in the band between them (less `fitMargin`). Also the `fitInset` option. `0, 0` (the default) is the plain symmetric fit. |
-| `viewer.play(name = 'showcase'): boolean` | Start a motion loop: the arm eases between poses (offsets from the baked pose, pulled back until the tool stays in frame) and holds each for about 3 s, long enough to settle sharp. `false` under `prefers-reduced-motion`. Pauses while the tool is held, for 3 s after it is let go, while the tab is hidden and while the canvas is offscreen. |
+| `viewer.play(name = 'showcase' \| poses[]): boolean` | `name`: one of the scene's `motions` (below), a built-in, or a list of poses (offsets in degrees from the opening pose, by joint name). Start a motion loop: the arm eases between poses (offsets from the baked pose, pulled back until the tool stays in frame) and holds each for about 3 s, long enough to settle sharp. `false` under `prefers-reduced-motion`. Pauses while the tool is held, for 3 s after it is let go, while the tab is hidden and while the canvas is offscreen. |
 | `viewer.stop()` | Stop the loop where it is. `setJoint` stops it too: a pose the page sets wins. |
 | `viewer.setBench(on = true, { color?, strength?, feather?, ms? })` | A faint desk top under the arm in the studio look: it catches the arm's shadow and fades out toward its edges (no visible rectangle). `color` is hex or `[r, g, b]`; the theme's own by default. `strength` 0..1, `feather` mm, `ms` the fade (450). |
 | `viewer.setScaleRef(id \| null, { at? })` | One prop beside the base for scale, fading in and out: any of the scene's props (below); `'mug'`, built in, is Ø82 × 95 mm in a neutral glaze. `at`: `[x, y]` mm on the floor from the base's axis. |
 | `viewer.setReach(radiusMm \| 'auto' \| null, { color?, opacity?, soft?, center?, fit?, ms? })` | A see-through hemisphere about J2's axis (`center`: a joint name or `[x, y, z]` mm), fading in over `ms` and out on `null`. The radius is a design figure the page passes; `'auto'` reads the scene's `reach` if it has one. `soft`: mm it fades in over above the floor (60). `fit: true` keeps the whole shell in the 'product' framing. |
 | `viewer.setFitScale(mmPerPx \| 'auto' \| null, scenes = [])` | True scale for the 'product' fit. A number holds that many mm per CSS px at the framing's centre (a floor: the camera still backs off rather than clip). `'auto'` frames the union of every scene loaded since plus `scenes` (scene.json URLs), posed alike and with all their tools, so Mini / Pro / Max share one scale and the largest never clips. Also the `fitScale` / `fitScenes` options. `viewer.getFitScale()` reads mm per px as drawn. |
-| `viewer.setExplode(t)` | `t` 0..1, the exploded view, set straight from scroll (no motion of its own; `0` is exactly the assembled arm). The base stays on the floor; every joint opens the same modest gap, each link sliding away from its parent's body. Each motor can the scene bakes as its own instance (`actuator`) slides out along its joint's axis, clear of its link and the links either side: toward the camera, or, for a can on the chain's line (J1, the roll joints), into its joint's gap, opened wider to hold it. The scale reference fades out by `t = 0.3`. The 'product' fit follows `t` with no lag, inside `fitInset`. The tool can't be grabbed while `t > 0`. |
-| `viewer.getParts(): { name, joint, model }[]` | The actuators to label: the scene's `actuators` (`"J1 RS04"`, its joint, its motor) when it lists them, else one per joint named by its short name, `model` null. |
-| `viewer.partScreen(name): [x, y, r] \| null` | Where a part is in CSS px within the canvas: its centre, and for a motor can its radius on screen (`0` otherwise), so a leader line can start at the can's edge. `name` is an actuator from `getParts()` (its can when the scene bakes one, else its joint's axis), a joint (`'J2'`), an instance or a link. Follows the pose, the explode and the camera; null if behind the eye. |
-| `viewer.partDepth(name): number \| null` | How far the part is from the eye along the view, mm: smaller is nearer, so nearer labels can win. |
+| `viewer.setExplode(t)` | `t` 0..1, the exploded view, set straight from scroll (no motion of its own; `0` is exactly the assembled arm). A scene's own `explode` map (below) moves its parts that far at `t = 1` instead, for any product (a board stack, a robot's insides); an extra part added with `explode: [dx, dy, dz]` lifts that far off its mount with it (a hat over its board). The base stays on the floor; every joint opens the same modest gap, each link sliding away from its parent's body. Each motor can the scene bakes as its own instance (`actuator`) slides out along its joint's axis, clear of its link and the links either side: toward the camera, or, for a can on the chain's line (J1, the roll joints), into its joint's gap, opened wider to hold it. The scale reference fades out by `t = 0.3`. The 'product' fit follows `t` with no lag, inside `fitInset`. The tool can't be grabbed while `t > 0`. |
+| `viewer.getParts({ arm? }): { name, joint, model }[]` | The parts to label: the scene's `parts` (`{ name, instances }`, joint and model null) first, then its `actuators` (`"J1 RS04"`, its joint, its motor) when it lists them, else one per joint named by its short name, `model` null. |
+| `viewer.partScreen(name, { arm? }): [x, y, r] \| null` | Where a part is in CSS px within the canvas: its centre, and for a motor can its radius on screen (`0` otherwise), so a leader line can start at the can's edge. `name` is an actuator from `getParts()` (its can when the scene bakes one, else its joint's axis), a joint (`'J2'`), an instance, a link, or a part from the scene's `parts` (the middle of its shown bounds). `arm`: an extra part's. Follows the pose, the explode, a placement and the camera; null if behind the eye. |
+| `viewer.partDepth(name, { arm? }): number \| null` | How far the part is from the eye along the view, mm: smaller is nearer, so nearer labels can win. |
 | `viewer.swapTool(id \| null, { ms = 1400 }): Promise<boolean>` | A lens-mount change: the mounted tool turns −45° about its axis, backs off along it and fades; the new one comes in, turns +45° and seats. Resolves `true` when seated, `false` if it couldn't load or a later `setTool` / `swapTool` / `loadScene` took over. Never rejects. Under reduced motion or in a hidden tab it is `setTool`. |
 | `viewer.toolPose({ arm? })` | `{ position, axis, slides }`: the tool centre point (the scene's `tools[id].tcp`, between the gryp's pads; else the grab point) in world mm, the tool's axis out of the flange, and per sliding joint of the shown tool the world direction its first moving part goes as the value rises. |
 | `viewer.solveTool(position, { axis = [0, 0, -1], from?, arm? })` | Joint angles (degrees, by short name) that put the grip point at `position` with the tool's axis along `axis`, solved from the pose now (or `from`, a `getPose().joints`). Not applied. `{ joints, error, tilt }`: mm and degrees short of it, so an unreachable point says so. |
@@ -61,11 +68,13 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | `viewer.grabProp(id, { arm? }): boolean` | Fix a shown prop to the tool exactly where it is now (close the jaws on it first): it rides with the tool, no jump. |
 | `viewer.releaseProp(): id \| null` | Let go: the prop stays exactly as posed (set it down first); one left above the floor eases down onto it, level. |
 | `viewer.propPose(id)` | `{ position, rotation, carried, shown }`: the prop's foot centre (mm) and 3×3 row-major rotation. |
-| `viewer.addArm(id, url, { at?, yaw?, frame?, mount?, body?, tool?, colorway?, joints?, hide? }): Promise<boolean>` | A second (third, …) arm from a baked scene (the same one or another), standing beside the first: below. |
+| `viewer.addArm(id, url, { at?, yaw?, frame?, mount?, body?, tool?, colorway?, joints?, hide?, explode? }): Promise<boolean>` | A second (third, …) arm from a baked scene (the same one or another), standing beside the first: below. |
 | `viewer.addBody(id, url, opts?): Promise<boolean>` | A static body (a baked scene with no joints, say Rose) placed as `addArm`, to mount arms on. |
 | `viewer.removeArm(id): boolean` | Take an extra arm or body away. |
 | `viewer.getArms()` | `[{ id, kind: 'arm' \| 'body', url, tool, mounts }]`. |
-| `viewer.placeArm(id, place, { ms = 0, lift = 0, joints?, hide? }): Promise<boolean>` | Move an extra arm's base to `place` (as `addArm`'s options), easing over `ms`: below. |
+| `viewer.placeArm(id, place, { ms = 0, lift = 0, joints?, hide?, t?, from?, explode? }): Promise<boolean>` | Move an extra arm's base to `place` (as `addArm`'s options), easing over `ms`: below. `id` may be `'main'`. `t` 0..1 sets the pose that share of the way at once, for scroll (from `from`, a place, else where it stood at the first `t` call). |
+| `viewer.placeBody(id, place, opts)` | `placeArm` for a body or the main scene: a product carried off one mount onto another (Skul off Rose's neck onto a desk), or the main scene set into a robot. |
+| `viewer.addMounts(id \| 'main', mounts, { scene? })` | Mounts added at run time, as the scene's `mounts`: where a board sits in a base, a pack in a chest, without re-baking the host. For `'main'`, `scene` (a scene URL) keeps them for that scene, so they hold across `loadScene`. Parts already on a mount follow when it moves. |
 | `viewer.bodyMount(id \| 'main', name)` | `{ position, rotation, pose }`: where a body's mount is in the world now (rotation 9 numbers, row-major: the arm base frame's axes), and the joints its scene suggests for an arm there. |
 | `viewer.toolScreen(): [x, y] \| null` | The grab point in CSS px within the canvas, for placing a "drag me" hint. |
 | `viewer.resize()` | Re-read the canvas's CSS size. A `ResizeObserver` already calls it; this is for the cases one misses. |
@@ -218,13 +227,20 @@ await viewer.moveTool([440, -100, 340], { arm: 'b', axis: [-0.71, 0, -0.71] });
 - **Mounts** are a scene's `mounts` (below): `{ "<name>": { origin, rotation,
   pose? } }`, the arm base frame on that body. `scripts/bake_static.mjs`
   bakes a body (say Rose) from a GLB with them.
-- **Primary only, for now:** grabbing with the pointer, `play`, `swapTool`,
-  the exploded view and the part labels. Extras survive `loadScene` (they are
-  repacked behind the new scene); `removeArm` them first if not wanted.
+- **Mounted stays mounted.** A part placed on a mount (`addArm` / `placeArm`
+  with `mount`) rides it: when the body under it moves, is placed, or explodes
+  it follows, so a hat on a board on a mount in an arm's base all move as one.
+- **Every part:** `setHidden`, `setOpacity`, `setFocus`, `setPose`,
+  `partScreen` and `getParts` take `{ arm: id }`; the scene's `explode` map
+  applies to extras too.
+- **Primary only, for now:** grabbing with the pointer, `play`, `swapTool`
+  and `setToolSeat`. Extras survive `loadScene` (they are repacked behind the
+  new scene, and re-seated on its mounts); `removeArm` them first if not wanted.
 
 Demos: `demo/duet.html` (two Pros across a bench; the first picks a can and
 holds it up, the second works on its top) and `demo/rose.html` (Rose's body,
-a Pro beside her flown onto her left shoulder and back).
+a Pro beside her flown onto her left shoulder and back). The product-page
+demos are under "Demo" below.
 
 **Stage overlays** (bench, scale reference, reach shell, swap fade) are drawn by
 the raster tier only; while any of the first three is on, `trace: true` holds
@@ -250,6 +266,10 @@ default, so a page that doesn't call them draws exactly what it did before.
 | `camera` | `{ target, distance, fov, aspect, azimuth, elevation, elevationRange }` |
 | `look` | Backdrop gradient, area lights, path depth, firefly clamp. |
 | `mounts?` | `{ "<name>": { origin: [x, y, z] mm, rotation: 3 rows, pose?: { J1: deg, … } } }`: where an arm's base frame goes on this body (`addArm` / `placeArm` with `mount`), and the joints to hold there. |
+| `parts?` | `[{ name, instances }]`: named groups of instances (`bake_static --parts`, `bake_rig`'s `parts`), for `setHidden`, `setOpacity`, `setFocus`, `partScreen` and labels. |
+| `explode?` | `{ "<part \| instance>": [dx, dy, dz] }` mm each moves at `setExplode(1)` (its link's rest frame). With it, the arm's own joint-gap explode is not used. |
+| `motions?` | `{ "<name>": [{ joint: deg, … }, …] }`: poses for `play(name)`, offsets from the opening pose. |
+| `units?` | `'mm'` (the default), `'cm'` or `'m'`. |
 
 The slabs are the tracer's own GPU layout (`vcad-kernel-raytrace`'s
 `GpuScene::instanced`): 48-byte BVH nodes, with a header and two records per
@@ -308,14 +328,45 @@ node packages/viewer/scripts/bake_static.mjs full.glb packages/viewer/scenes/ros
 
 `--loon` gives each part its material (the export does not carry them),
 `--drop` leaves nodes out (Rose's own arms), `--mounts` is copied into
-`scene.json`'s `mounts`. One instance per material.
+`scene.json`'s `mounts`. One instance per material, unless `--parts` says
+otherwise. Every flag is in the script's header.
+
+### Baking a product scene
+
+Which script, by what the page does with the product:
+
+| product | how | page calls |
+|---|---|---|
+| a static thing shown alone, turned, ghosted, exploded (Nerv, Nogn, Hart, Torc) | `bake_static.mjs IN.glb OUT --parts parts.json --explode explode.json [--mounts mounts.json]` | `spin`, `setExplode`, `setOpacity(part)`, `setFocus(part)`, `partScreen(part)` |
+| one piece of a bigger model (Skul is Rose's head) | `bake_static.mjs full.glb OUT --loon full.loon --keep '^(cortex-\|head-H1_i)' --recentre` | `placeBody('main', { mount }, { t })` |
+| a body others mount on (Rose, a desk) | `bake_static.mjs … --mounts mounts.json --parts parts.json` | `addBody`, `addMounts`, `setHidden(part, { arm })` |
+| something with several chains (Frog, Kywy) | `bake_rig.mjs IN.glb rig.json OUT` (links by node regex, joints, `parts`, `explode`, `mounts`, `motions`, `slides`) | `setPose`, `setJoint(full name)`, `play(motion)` |
+| an arm and its tools (Lymb + Gryp, Chuk, Knub) | `bake_lymb.py` in the `rose` repo; a tool's moving part as a `slides` entry (`turn` for a rotary one) | `setTool`, `swapTool`, `setToolSeat`, `setJoint(slide)` |
+
+- **Parts files.** `--parts` is `{ "<part>": "<regex on GLB node names>" }`:
+  each part becomes its own instance (keeping its materials), so it can be
+  hidden, ghosted, exploded and labelled by name. `--explode` is
+  `{ "<part>": [dx, dy, dz] }` mm at `t = 1`.
+- **KiCad boards.** `kicad-cli pcb export glb` writes metres, Y up: pass
+  `--units m --y-up`. A full board is ~500k triangles (Nogn: 496k): decimate
+  it to well under 100k (passives merged per material) before baking, or the
+  page loads megabytes for parts no one sees. Name the nodes you will want as
+  parts (SoC, connectors, heatsink) before decimating.
+- **Recentre** a product shown on its own: its footprint's middle at its
+  lowest point becomes the origin, which is also the frame a mount places it by.
+- **Stand-ins.** `demo/fixtures/make.mjs` writes procedural GLBs (a board and
+  a hat, a pack, a desk, a quadruped, a tool with a turning lock) and bakes
+  them with both scripts into `scenes/fixtures/`: a worked example of every
+  kind above.
 
 ### What a scene can say besides its links
 
 - `slides`: sliding joints, `[{ name, unit, range, value, moves: [{ instance,
-  axis }] }]`. Each named instance (packer splits `name#1` included) moves
-  `axis` (its link's rest frame, per unit of the joint) times the joint's
-  change from `value`, as baked. `setJoint(name, v)` drives it, `getPose()`
+  axis, origin?, turn? }] }]`. Each named instance (packer splits `name#1`
+  included) moves `axis` (its link's rest frame, per unit of the joint) times
+  the joint's change from `value`, as baked; with `turn: true` it turns about
+  `axis` through `origin` instead, a degree per unit (Chuk's lock ring, an
+  eighth of a turn: `unit: 'deg', range: [0, 45]`). `setJoint(name, v)` drives it, `getPose()`
   reports it with the other joints. A viewer older than this ignores them.
 - `tools[id].tcp`: the tool centre point in the tool link's rest frame
   (`toolPose`, `solveTool`, `moveTool` work on it).
@@ -372,6 +423,24 @@ node packages/viewer/scripts/build.mjs
 VCAD_REPO=$PWD uv run ... python ../rose/arm/viewer/bake_lymb.py packages/viewer/scenes/lymb
 node packages/viewer/scripts/serve.mjs       # http://localhost:4178/demo/
 ```
+
+The product-page demos (`node demo/fixtures/make.mjs --bake <bake_instanced>`
+first; each has a scrubber that stands in for the page's scroll, chapter
+buttons, and `?noraster`, `?light`, `?nolabels`):
+
+- `demo/tool-reveal.html`: the Gryp alone, the arm fading in round it and the
+  tool seating with the swap's twist (scroll), a close-up of the jaws
+  closing, the Knub's ball, the Chuk stand-in's lock turning an eighth of a turn.
+- `demo/skul.html`: Skul on a turntable, then off Rose's neck (her head
+  hidden) and onto a desk, scrubbed, closing in as it lands.
+- `demo/boards.html`: a board on a turntable; the board-and-hat stack
+  exploded with labels; set into a ghosted Lymb base; a pack in Rose's
+  ghosted chest.
+- `demo/quad.html`: a four-legged robot standing, crouching (scroll),
+  walking (`play('walk')`), and its battery shown through a ghosted body.
+- `demo/configurator.html`: Lymb size, tool, controller and brain (mounted
+  in the base, the brain on the controller), see-inside; the size swap keeps
+  the mounted parts.
 
 `demo/pick.html` is the gryp pick and place, driven only through the
 `createViewer` object: open, close on the Ø82 mug, lift it level, swing it on

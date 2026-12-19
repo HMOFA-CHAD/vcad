@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@vcad/viewer: tool pages (Gryp, Chuk, Knub)</title>
+<link rel="stylesheet" href="stage.css">
+</head>
+<body>
+<main>
+  <h1>Tool pages: the tool alone, then the arm, then the seat</h1>
+  <p class="note">Lymb Pro with its Gryp and Knub. The arm starts hidden (<code>setOpacity('@arm', 0)</code>), fades in
+    under the scroll, and the tool seats with the swap's −45° twist (<code>setToolSeat</code>). The Chuk chapter is a
+    stand-in (<code>demo/fixtures/make.mjs</code>) until Lymb is baked with a Chuk: its lock is a <code>turn</code>
+    slide, driven by <code>setJoint('lock', deg)</code>.</p>
+  <div class="stage"><canvas id="stage"></canvas><div class="labels" id="labels"></div></div>
+  <div class="row" id="chapters"></div>
+  <div class="row"><b>scroll</b><input id="scrub" type="range" min="0" max="0.9999" step="0.0005" value="0"></div>
+  <pre id="log"></pre>
+</main>
+<script type="module">
+  import { stage, chapters, labels, say } from './stage.js';
+
+  const viewer = await stage('../scenes/lymb/pro/scene.json', { tool: 'gryp' });
+  const label = labels(viewer, []);
+  const clamp = (v) => Math.max(0, Math.min(1, v));
+  let token = 0;
+
+  // Back to the arm with its Gryp: no extras, nothing hidden, no close-up.
+  const reset = async (tool = 'gryp') => {
+    const t = ++token;
+    for (const a of viewer.getArms()) viewer.removeArm(a.id);
+    viewer.spin(0);
+    viewer.setHidden([]);
+    viewer.setOpacity('*', 1);
+    viewer.setFocus(null);
+    if (viewer.stats.tool !== tool) await viewer.setTool(tool);
+    return t;
+  };
+
+  chapters(viewer, [
+    {
+      name: 'Gryp alone',
+      async enter(v) {
+        await reset('gryp');
+        v.setOpacity('@arm', 0);
+        v.setToolSeat(1);
+        v.setView(-55, 18, { ms: 600 });
+        v.spin(10);
+        label([]);
+      },
+    },
+    {
+      name: 'Lymb appears, the Gryp seats (scroll)',
+      async enter(v) {
+        await reset('gryp');
+        v.setView(-40, 22, { ms: 700 });
+      },
+      at(v, k) {
+        // First the arm fades in round the tool, then the tool twists and seats.
+        v.setOpacity('@arm', clamp(k / 0.45));
+        v.setToolSeat(1 - clamp((k - 0.4) / 0.55));
+      },
+    },
+    {
+      name: 'Gryp: the jaws (scroll)',
+      async enter(v) {
+        await reset('gryp');
+        v.setFocus(['tool-gryp-jaw_l', 'tool-gryp-jaw_r'], { ms: 900, margin: 0.12 });
+        v.setView(-70, 14, { ms: 900 });
+        label([]);
+      },
+      at(v, k) {
+        v.setJoint('jaw', 80 - 70 * Math.sin(k * Math.PI));
+      },
+    },
+    {
+      name: 'Knub: the ball',
+      async enter(v) {
+        const t = await reset('gryp');
+        await v.swapTool('knub');
+        if (t !== token) return;
+        v.setFocus('@tool', { ms: 900, margin: 0.1 });
+        v.setView(-60, 20, { ms: 900 });
+      },
+    },
+    {
+      name: 'Chuk: the lock, an eighth of a turn (scroll, stand-in)',
+      async enter(v) {
+        const t = await reset('gryp');
+        v.setHidden(['*']);
+        await v.addBody('chuk', '../scenes/fixtures/chuk/scene.json', { at: [0, 0, 0] });
+        if (t !== token) return;
+        v.setFocus({ arm: 'chuk' }, { margin: 0.12 });
+        v.setView(-30, 32, { ms: 700 });
+        label([{ name: 'lock', arm: 'chuk' }]);
+      },
+      at(v, k) {
+        v.setJoint('lock', 45 * clamp((k - 0.15) / 0.7), { arm: 'chuk' });
+      },
+    },
+  ]);
+  say('ready');
+</script>
+</body>
+</html>

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@vcad/viewer: multi-chain robots (Frog, Kywy)</title>
+<link rel="stylesheet" href="stage.css">
+</head>
+<body>
+<main>
+  <h1>Multi-chain robots: a pose per chapter, a walk, the insides</h1>
+  <p class="note">A quadruped stand-in for Frog and Kywy (<code>demo/fixtures/make.mjs</code>, baked with
+    <code>bake_rig.mjs</code>): four legs, each a hip and a knee off one body. Joints go by full name
+    (<code>FL_hip</code>); <code>setPose</code> sets several at once, the scroll scrubs between poses,
+    <code>play('walk')</code> runs the scene's own motion, and the battery rides the body's <code>pack</code> mount.</p>
+  <div class="stage"><canvas id="stage"></canvas><div class="labels" id="labels"></div></div>
+  <div class="row" id="chapters"></div>
+  <div class="row"><b>scroll</b><input id="scrub" type="range" min="0" max="0.9999" step="0.0005" value="0"></div>
+  <pre id="log"></pre>
+</main>
+<script type="module">
+  import { stage, chapters, labels, say } from './stage.js';
+
+  const viewer = await stage('../scenes/fixtures/quad/scene.json');
+  const label = labels(viewer, []);
+  const rest = viewer.getPose().joints;
+  // A crouch: every knee folds; the body comes down by what the legs lost in height, so the feet stay on the floor
+  // (the body is the scene's root, so the page lowers it with placeBody('main', { at })).
+  const CROUCH = { FL_hip: -45, FR_hip: -45, HL_hip: 45, HR_hip: 45, FL_knee: 90, FR_knee: 90, HL_knee: -90, HR_knee: -90 };
+  const DEG = Math.PI / 180;
+  const legHeight = (hip, knee) => 120 * Math.cos(hip * DEG) + 116 * Math.cos((hip + knee) * DEG); // thigh, shin to foot
+  const mix = (a, b, k) => Object.fromEntries(Object.keys(b).map((n) => [n, a[n] + (b[n] - a[n]) * k]));
+  const clamp = (v) => Math.max(0, Math.min(1, v));
+  let token = 0;
+
+  const reset = () => {
+    const t = ++token;
+    viewer.stop();
+    viewer.spin(0);
+    viewer.setExplode(0);
+    viewer.setOpacity('*', 1);
+    viewer.setFocus(null);
+    viewer.placeBody('main', { at: [0, 0, 0] });
+    label([]);
+    return t;
+  };
+
+  chapters(viewer, [
+    {
+      name: 'standing, turntable',
+      async enter(v) {
+        reset();
+        await v.setPose(rest, { ms: 600 });
+        v.setView(-35, 16, { ms: 600 });
+        v.spin(12);
+      },
+    },
+    {
+      name: 'crouch (scroll)',
+      enter(v) {
+        reset();
+        v.setView(-80, 10, { ms: 700 });
+      },
+      at(v, k) {
+        const pose = mix(rest, CROUCH, clamp(k / 0.8));
+        v.setPose(pose);
+        v.placeBody('main', { at: [0, 0, legHeight(pose.FL_hip, pose.FL_knee) - legHeight(rest.FL_hip, rest.FL_knee)] });
+      },
+    },
+    {
+      name: 'walk',
+      async enter(v) {
+        reset();
+        await v.setPose(rest, { ms: 500 });
+        v.setView(-60, 14, { ms: 700 });
+        v.play('walk');
+      },
+    },
+    {
+      name: 'the battery inside (scroll)',
+      async enter(v) {
+        const t = reset();
+        await v.setPose(rest, { ms: 500 });
+        if (!v.getArms().some((a) => a.id === 'pack')) await v.addBody('pack', '../scenes/fixtures/pack/scene.json', { mount: 'pack', body: 'main' });
+        if (t !== token) return;
+        v.setView(-40, 30, { ms: 700 });
+        label([{ name: 'shell', arm: 'pack', text: 'battery' }]);
+      },
+      at(v, k) {
+        // The body ghosts, then lifts off the legs (the scene's explode map) to show the pack seated in it.
+        v.setOpacity('body', 1 - 0.8 * clamp(k / 0.4));
+        v.setExplode(clamp((k - 0.4) / 0.5));
+      },
+    },
+  ]);
+  say(`ready: ${Object.keys(rest).length} joints (${Object.keys(rest).join(', ')})`);
+</script>
+</body>
+</html>

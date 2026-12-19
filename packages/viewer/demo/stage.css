@@ -1,0 +1,17 @@
+/* The stage demos: the shop's Pilot Light look (page colour, hairlines, one orange accent, square corners). */
+body { margin: 0; font: 13px/1.45 ui-sans-serif, system-ui, sans-serif; background: #0b0907; color: #e9e3d8; }
+body.light { background: #f3eee4; color: #1b1814; }
+main { max-width: 1080px; margin: 0 auto; padding: 20px; }
+h1 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+p.note { margin: 0 0 12px; opacity: 0.7; max-width: 70ch; }
+.stage { position: relative; border-top: 1px solid rgba(127, 127, 127, 0.25); border-bottom: 1px solid rgba(127, 127, 127, 0.25); }
+canvas { display: block; width: 100%; aspect-ratio: 16 / 10; }
+.labels { position: absolute; inset: 0; pointer-events: none; }
+.labels span { position: absolute; transform: translate(-50%, -150%); font: 500 11px/1 ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: 0.02em; padding: 3px 6px; border: 1px solid #ff6a13; color: inherit; background: rgba(11, 9, 7, 0.6); white-space: nowrap; }
+body.light .labels span { background: rgba(243, 238, 228, 0.75); }
+.row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+button { font: inherit; padding: 4px 10px; border: 1px solid rgba(127, 127, 127, 0.4); background: none; color: inherit; border-radius: 0; cursor: pointer; }
+button.on { border-color: #ff6a13; color: #ff6a13; }
+input[type=range] { flex: 1; min-width: 240px; accent-color: #ff6a13; }
+pre { margin-top: 10px; font: 11px/1.4 ui-monospace, monospace; opacity: 0.7; white-space: pre-wrap; max-height: 9em; overflow: auto; }

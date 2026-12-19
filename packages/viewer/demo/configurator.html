@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@vcad/viewer: configurator</title>
+<link rel="stylesheet" href="stage.css">
+</head>
+<body>
+<main>
+  <h1>Configurator: arm, tool, controller, brain</h1>
+  <p class="note">Lymb is the main scene; the controller (Nerv stand-in) sits on a <code>nerv</code> mount in its base,
+    the brain (Nogn stand-in) on the controller's <code>hat</code> mount. Changing the size reloads the arm
+    (<code>loadScene</code>) and the mounted parts stay on. Stand-ins from <code>demo/fixtures/make.mjs</code>.</p>
+  <div class="stage"><canvas id="stage"></canvas><div class="labels" id="labels"></div></div>
+  <div class="row" id="size"><b>size</b></div>
+  <div class="row" id="tool"><b>tool</b></div>
+  <div class="row" id="parts"><b>parts</b></div>
+  <pre id="log"></pre>
+</main>
+<script type="module">
+  import { stage, labels, say } from './stage.js';
+
+  const SIZES = { mini: '../scenes/lymb/mini/scene.json', pro: '../scenes/lymb/pro/scene.json', max: '../scenes/lymb/max/scene.json' };
+  const NERV = { origin: [0, 0, 22], rotation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] };
+  const viewer = await stage(SIZES.pro, { tool: 'gryp' });
+  // Where the controller goes in each size's base: one call per scene url, so it holds across loadScene.
+  for (const url of Object.values(SIZES)) viewer.addMounts('main', { nerv: NERV }, { scene: url });
+  const label = labels(viewer, []);
+  const state = { size: 'pro', tool: 'gryp', nerv: false, nogn: false, inside: false };
+
+  // Labelled only while the base is see-through: inside a solid base they would float over nothing.
+  const relabel = () =>
+    label(!state.inside ? [] : [
+      ...(state.nerv ? [{ name: 'pcb', arm: 'nerv', text: 'controller' }] : []),
+      ...(state.nogn ? [{ name: 'soc', arm: 'nogn', text: 'brain' }] : []),
+    ]);
+  const ghost = () => {
+    // With a board in it, the base ghosts so it shows; otherwise it is solid.
+    const see = state.inside && (state.nerv || state.nogn);
+    viewer.setOpacity(['base', 'turret'], see ? 0.22 : 1, { ms: 500 });
+    viewer.setFocus(see ? { mount: 'nerv', arm: 'main', r: 80 } : null, { ms: 900 });
+  };
+
+  const row = (id, items, on, pick) => {
+    const box = document.getElementById(id);
+    const buttons = items.map(([key, text]) => {
+      const b = document.createElement('button');
+      b.textContent = text;
+      b.onclick = async () => {
+        await pick(key);
+        buttons.forEach((x, i) => x.classList.toggle('on', on(items[i][0])));
+      };
+      box.append(b);
+      return b;
+    });
+    buttons.forEach((x, i) => x.classList.toggle('on', on(items[i][0])));
+  };
+
+  row('size', [['mini', 'Mini'], ['pro', 'Pro'], ['max', 'Max']], (k) => state.size === k, async (k) => {
+    if (k === state.size) return;
+    state.size = k;
+    await viewer.loadScene(SIZES[k]);
+    await viewer.setTool(state.tool);
+    ghost();
+    say(`size ${k}: ${viewer.getArms().map((a) => a.id).join(', ') || 'no parts'} still mounted`);
+  });
+  row('tool', [['gryp', 'Gryp'], ['knub', 'Knub'], [null, 'bare']], (k) => state.tool === k, async (k) => {
+    state.tool = k;
+    await viewer.swapTool(k);
+  });
+  row('parts', [['nerv', 'controller'], ['nogn', 'brain'], ['inside', 'see inside']], (k) => state[k], async (k) => {
+    state[k] = !state[k];
+    if (k === 'nogn' && state.nogn) state.nerv = true; // the brain rides on the controller
+    if (k === 'nerv' && !state.nerv) state.nogn = false;
+    const have = new Set(viewer.getArms().map((a) => a.id));
+    if (state.nerv && !have.has('nerv')) await viewer.addBody('nerv', '../scenes/fixtures/board/scene.json', { mount: 'nerv', body: 'main' });
+    if (state.nogn && !have.has('nogn')) await viewer.addBody('nogn', '../scenes/fixtures/hat/scene.json', { mount: 'hat', body: 'nerv' });
+    if (!state.nogn && have.has('nogn')) viewer.removeArm('nogn');
+    if (!state.nerv && have.has('nerv')) viewer.removeArm('nerv');
+    ghost();
+    relabel();
+    document.querySelectorAll('#parts button').forEach((b, i) => b.classList.toggle('on', state[['nerv', 'nogn', 'inside'][i]]));
+  });
+  say('ready');
+</script>
+</body>
+</html>

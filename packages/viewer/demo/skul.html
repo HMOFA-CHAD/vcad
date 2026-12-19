@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@vcad/viewer: Skul</title>
+<link rel="stylesheet" href="stage.css">
+</head>
+<body>
+<main>
+  <h1>Skul: alone, then off Rose's neck and onto a desk</h1>
+  <p class="note">Skul is the main scene (Rose's cortex head, baked on its own with <code>bake_static --keep
+    --recentre</code>). Rose comes in as a body with her own head hidden; Skul sits on her <code>neck</code> mount and
+    the scroll carries it to the desk's <code>top</code> mount (<code>placeBody('main', …, { t })</code>). The desk is
+    a stand-in (<code>demo/fixtures/make.mjs</code>).</p>
+  <div class="stage"><canvas id="stage"></canvas><div class="labels" id="labels"></div></div>
+  <div class="row" id="chapters"></div>
+  <div class="row"><b>scroll</b><input id="scrub" type="range" min="0" max="0.9999" step="0.0005" value="0"></div>
+  <pre id="log"></pre>
+</main>
+<script type="module">
+  import { stage, chapters, say } from './stage.js';
+
+  const viewer = await stage('../scenes/skul/scene.json');
+  const NECK = { mount: 'neck', body: 'rose' };
+  const DESK = { mount: 'top', body: 'desk' };
+  let token = 0;
+
+  chapters(viewer, [
+    {
+      name: 'Skul alone',
+      async enter(v) {
+        ++token;
+        for (const a of v.getArms()) v.removeArm(a.id);
+        v.setBench(false);
+        v.setFocus(null);
+        await v.placeBody('main', { at: [0, 0, 0] });
+        v.setView(-30, 12, { ms: 600 });
+        v.spin(12);
+      },
+    },
+    {
+      name: 'off the neck, onto the desk (scroll)',
+      async enter(v) {
+        const t = ++token;
+        v.spin(0);
+        const have = new Set(v.getArms().map((a) => a.id));
+        if (!have.has('rose')) await v.addBody('rose', '../scenes/rose/scene.json', { at: [0, 0, 0] });
+        if (!have.has('desk')) await v.addBody('desk', '../scenes/fixtures/desk/scene.json', { at: [900, -250, 0], yaw: 90 });
+        if (t !== token) return;
+        v.setHidden(['head'], { arm: 'rose' });
+        await v.placeBody('main', NECK, { t: 0, from: NECK });
+        v.setView(-60, 12, { ms: 800 });
+        v.setBench(true);
+      },
+      at(v, k) {
+        // Lift clear of the shoulders first, then across and down: one arc along the scroll.
+        v.placeBody('main', DESK, { t: Math.max(0, Math.min(1, (k - 0.1) / 0.7)), from: NECK, lift: 260 });
+        // Landed: close in on Skul on the desk.
+        v.setFocus('*', { k: Math.max(0, Math.min(1, (k - 0.8) / 0.2)), margin: 0.25 });
+      },
+    },
+  ]);
+  say('ready');
+</script>
+</body>
+</html>
