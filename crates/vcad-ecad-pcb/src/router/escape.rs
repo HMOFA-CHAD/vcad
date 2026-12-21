@@ -31,6 +31,11 @@ const MAX_FIELD_PITCH: f64 = 1.0;
 const MAX_GAP_TRACKS: i64 = 4;
 /// Fixed-point scale for integer flow costs (mm → cost units).
 const COST_SCALE: f64 = 1000.0;
+/// Cost per mm of leg-length shortfall, in mm of escape travel. Large enough
+/// that a full field drops short legs before long ones, small enough that a
+/// long leg never claims a far channel at the expense of many short nets
+/// (1000 lost 4 nets on kore lean D1; 3 keeps them).
+const LEG_PRIORITY_SCALE: f64 = 3.0;
 
 /// One pad of a detected field: world position and a conservative radius.
 #[derive(Debug, Clone)]
@@ -405,6 +410,23 @@ pub fn plan_field_escapes_toward(
     width: f64,
     toward: Option<Vec2>,
 ) -> Vec<Option<EscapePlan>> {
+    plan_field_escapes_weighted(session, pcb, field, endpoints, width, toward, None)
+}
+
+/// [`plan_field_escapes_toward`] with a per-endpoint leg length (`legs`, same
+/// order as `endpoints`). When the field cannot take every endpoint, the flow
+/// places the longest legs first: a long leg has the fewest layers and
+/// channels to spare. The preference outranks escape length (it is priced in
+/// whole boards), so it only decides WHICH endpoints are placed, never how.
+pub fn plan_field_escapes_weighted(
+    session: &RouteSession,
+    pcb: &Pcb,
+    field: &PinField,
+    endpoints: &[(String, Vec2)],
+    width: f64,
+    toward: Option<Vec2>,
+    legs: Option<&[f64]>,
+) -> Vec<Option<EscapePlan>> {
     let mut out: Vec<Option<EscapePlan>> = vec![None; endpoints.len()];
     if endpoints.is_empty() {
         return out;
@@ -543,7 +565,16 @@ pub fn plan_field_escapes_toward(
     // pad exits (the pad's own copper is same-net and doesn't block).
     for (k, (conn_net, pad_pt)) in endpoints.iter().enumerate() {
         let pad_node = pad_base + k;
-        net.add_edge(s, pad_node, 1, 0);
+        // Shorter legs pay more to be placed, so a full field drops them first.
+        let skip_cost = legs
+            .and_then(|l| {
+                l.get(k)
+                    .map(|&len| (len, l.iter().copied().fold(0.0, f64::max)))
+            })
+            .map_or(0, |(len, longest)| {
+                ((longest - len) * LEG_PRIORITY_SCALE * COST_SCALE) as i64
+            });
+        net.add_edge(s, pad_node, 1, skip_cost);
         let clearance = session.clearance_for(conn_net);
         let hw = session.width_for(conn_net, width) / 2.0;
         let fi = ((pad_pt.x - grid.origin.x) / grid.pitch - 0.5).round() as isize;
@@ -741,6 +772,8 @@ pub fn plan_multilayer_escapes(
             Vec2::new(0.0, dy.signum())
         }
     };
+    // an endpoint's leg: pad to its net's target
+    let leg_len = |k: usize| dist(endpoints[k].1, endpoints[k].2);
     for (li, &layer) in layers.iter().enumerate() {
         if left.is_empty() {
             break;
@@ -761,15 +794,21 @@ pub fn plan_multilayer_escapes(
         let mut still = Vec::new();
         let n0 = left.len();
         // biggest group first; each later group sees the earlier escapes
+        // Longest leg first: a long leg has the fewest layers/channels to
+        // spare, so it claims the shallow channels before short nets do.
+        let mut ranked = left.clone();
+        ranked.sort_by(|&a, &b| leg_len(b).total_cmp(&leg_len(a)));
         let mut groups: Vec<(Vec2, Vec<usize>)> = Vec::new();
-        for &k in &left {
+        for &k in &ranked {
             let d = side(k);
             match groups.iter_mut().find(|(g, _)| g.x == d.x && g.y == d.y) {
                 Some((_, v)) => v.push(k),
                 None => groups.push((d, vec![k])),
             }
         }
-        groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        // groups with the longest leg go first; size breaks ties
+        let reach = |v: &[usize]| v.iter().map(|&k| leg_len(k)).fold(0.0, f64::max);
+        groups.sort_by(|(_, a), (_, b)| reach(b).total_cmp(&reach(a)).then(b.len().cmp(&a.len())));
         for (dir, ks) in groups {
             let lf = PinField {
                 pads: base.clone(),
@@ -782,7 +821,16 @@ pub fn plan_multilayer_escapes(
                 .iter()
                 .map(|&k| (endpoints[k].0.clone(), endpoints[k].1))
                 .collect();
-            let plans = plan_field_escapes_toward(session, pcb, &lf, &batch, width, Some(dir));
+            let legs: Vec<f64> = ks.iter().map(|&k| leg_len(k)).collect();
+            let plans = plan_field_escapes_weighted(
+                session,
+                pcb,
+                &lf,
+                &batch,
+                width,
+                Some(dir),
+                Some(&legs),
+            );
             for (k, plan) in ks.into_iter().zip(plans) {
                 match plan {
                     Some(p) => {
@@ -1134,6 +1182,91 @@ mod tests {
         assert!(
             ok <= 6,
             "20 pins cannot all escape a 3-gap wall (planned {ok})"
+        );
+    }
+
+    #[test]
+    fn long_legs_claim_the_shallow_layer_first() {
+        // 8 inner pads all leaving +x; the 4 short-leg pads are listed
+        // first. With the channel wall only fitting some of them, the
+        // long-leg pads must not end up on a deeper layer than any short one.
+        let pcb = board(vec![bga(8, 8, 0.65, 0.3, Vec2::new(25.0, 25.0))], 0.1, 0.1);
+        let fields = detect_pin_fields(&pcb);
+        let field = &fields[0];
+        let session = RouteSession::from_pcb(&pcb);
+        let mut eps = Vec::new();
+        for (n, (i, j)) in [
+            (2usize, 2usize),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (2, 3),
+            (3, 3),
+            (4, 3),
+            (5, 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let short = n < 4;
+            let tx = if short { 35.0 } else { 58.0 };
+            eps.push((
+                format!("N{n}"),
+                Vec2::new(25.0 + i as f64 * 0.65, 25.0 + j as f64 * 0.65),
+                Vec2::new(tx, 27.0),
+            ));
+        }
+        let layers = [PcbLayer::FCu, PcbLayer::FCu];
+        let via_r = |_l: PcbLayer| 0.15;
+        let plans = plan_multilayer_escapes(&session, &pcb, field, &eps, &layers, &[], &via_r, 0.1);
+        let depth = |k: usize| plans[k].as_ref().map(|(li, _)| *li).unwrap_or(usize::MAX);
+        let max_long = (4..8).map(depth).max().unwrap();
+        let min_short = (0..4).map(depth).min().unwrap();
+        assert!(
+            max_long <= min_short || max_long == 0,
+            "long legs deeper ({max_long}) than a short leg ({min_short})"
+        );
+    }
+
+    #[test]
+    fn a_full_field_places_the_longest_legs() {
+        // 36 interior pads cannot all escape an 8x8 field. Whichever ones the
+        // flow places, with leg weights it must prefer the long-leg half.
+        let pcb = board(vec![bga(8, 8, 0.65, 0.3, Vec2::new(25.0, 25.0))], 0.1, 0.1);
+        let fields = detect_pin_fields(&pcb);
+        let field = &fields[0];
+        let session = RouteSession::from_pcb(&pcb);
+        let mut eps = Vec::new();
+        let mut legs = Vec::new();
+        for j in 1..=6usize {
+            for i in 1..=6usize {
+                eps.push((
+                    format!("N{i}_{j}"),
+                    Vec2::new(25.0 + i as f64 * 0.65, 25.0 + j as f64 * 0.65),
+                ));
+                legs.push(if (i + j) % 2 == 0 { 30.0 } else { 5.0 });
+            }
+        }
+        let long_placed = |plans: &[Option<EscapePlan>]| {
+            (0..eps.len())
+                .filter(|&k| legs[k] > 10.0 && plans[k].is_some())
+                .count()
+        };
+        let placed = |plans: &[Option<EscapePlan>]| plans.iter().flatten().count();
+        let flat = plan_field_escapes_weighted(&session, &pcb, field, &eps, 0.1, None, None);
+        let weighted =
+            plan_field_escapes_weighted(&session, &pcb, field, &eps, 0.1, None, Some(&legs));
+        assert!(placed(&flat) < eps.len(), "field must be over-full");
+        assert_eq!(
+            placed(&weighted),
+            placed(&flat),
+            "weights must not cost escapes"
+        );
+        assert!(
+            long_placed(&weighted) > long_placed(&flat),
+            "long legs placed: weighted {} vs flat {}",
+            long_placed(&weighted),
+            long_placed(&flat)
         );
     }
 }
