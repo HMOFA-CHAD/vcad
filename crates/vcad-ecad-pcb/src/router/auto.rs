@@ -604,6 +604,9 @@ fn route_all_once(
             ps.vias.len(),
             ps.failed_pads.len()
         );
+        for (net, pt) in &ps.failed_pads {
+            log::debug!("prestitch stranded: {net} at ({:.3},{:.3})", pt.x, pt.y);
+        }
         Some(ps)
     } else {
         None
@@ -613,11 +616,11 @@ fn route_all_once(
         Some(ps) if !ps.vias.is_empty() => {
             let mut p = pcb.clone();
             let copper = copper_layers(pcb);
-            for (a, b, net, l) in &ps.stubs {
+            for (a, b, net, l, sw) in &ps.stubs {
                 p.traces.push(vcad_ir::ecad::Trace {
                     start: *a,
                     end: *b,
-                    width,
+                    width: *sw,
                     layer: *l,
                     net: net.clone(),
                     source: Some(vcad_ir::ecad::CopperSource::Autoroute),
@@ -969,7 +972,7 @@ fn route_all_once(
         }
         let copper = copper_layers(pcb);
         for round in 0..ISLAND_STITCH_ROUNDS {
-            let board = realized_board(pcb, &placed, &stitch, &session, width);
+            let board = realized_board(pcb, &placed, &stitch, &session);
             let islands = crate::drc::pad_islands(&board);
             let mut added = 0usize;
             let mut stranded = 0usize;
@@ -1011,14 +1014,15 @@ fn route_all_once(
                                 &mut spans,
                                 true,
                                 &holes_now,
+                                true,
                             ) {
                                 Some(Escape {
                                     via: Some(v),
                                     stubs,
                                     ..
                                 }) => {
-                                    for (a, b) in stubs {
-                                        stitch.stubs.push((a, b, net.clone(), pad_layer));
+                                    for (a, b, sw) in stubs {
+                                        stitch.stubs.push((a, b, net.clone(), pad_layer, sw));
                                     }
                                     let (sa, sb) = (span[0], span[span.len() - 1]);
                                     stitch.vias.push((v, net.clone(), sa, sb));
@@ -1045,7 +1049,7 @@ fn route_all_once(
     // Invariant audit over everything this pass is about to emit — placed
     // routes plus the plane stitching — against the settled session.
     audit_placed(&session, pcb, &placed);
-    audit_stitch(&session, pcb, &stitch, width);
+    audit_stitch(&session, pcb, &stitch);
 
     // Flatten the placed connections into the result.
     let mut traces = Vec::new();
@@ -1089,17 +1093,17 @@ fn route_all_once(
         let pre_pads: Vec<Vec2> = ps
             .stubs
             .iter()
-            .map(|(a, _, _, _)| *a)
+            .map(|(a, _, _, _, _)| *a)
             .chain(ps.vias.iter().map(|(v, _, _, _)| *v))
             .collect();
         let near = |p: Vec2| pre_pads.iter().any(|q| dist(*q, p) < 1e-3);
         let dup_vias: Vec<Vec2> = stitch
             .stubs
             .iter()
-            .filter(|(a, _, _, _)| near(*a))
-            .map(|(_, b, _, _)| *b)
+            .filter(|(a, _, _, _, _)| near(*a))
+            .map(|(_, b, _, _, _)| *b)
             .collect();
-        stitch.stubs.retain(|(a, _, _, _)| !near(*a));
+        stitch.stubs.retain(|(a, _, _, _, _)| !near(*a));
         stitch
             .vias
             .retain(|(v, _, _, _)| !near(*v) && !dup_vias.iter().any(|d| dist(*d, *v) < 1e-3));
@@ -1110,11 +1114,11 @@ fn route_all_once(
     }
     // Fold in the plane stitching: dog-bone stubs (each on its pad's layer) and
     // the stitching vias themselves.
-    for (a, b, net, l) in &stitch.stubs {
+    for (a, b, net, l, sw) in &stitch.stubs {
         traces.push(RoutedTrace {
             start: *a,
             end: *b,
-            width: session.width_for(net, width),
+            width: *sw,
             layer: *l,
             net: net.clone(),
         });
@@ -1842,10 +1846,32 @@ fn route_pass(
                 });
                 e.via_pts.push((*pt, *sa, *sb));
             }
-            for (a, b, net, l) in &st.stubs {
-                if let Some(e) = by_net.get_mut(net) {
-                    e.stubs.push((*a, *b, *l));
+            let mut necks: BTreeMap<String, Placed> = BTreeMap::new();
+            for (a, b, net, l, sw) in &st.stubs {
+                let full = session.width_for(net, width);
+                if (*sw - full).abs() < 1e-9 {
+                    if let Some(e) = by_net.get_mut(net) {
+                        e.stubs.push((*a, *b, *l));
+                    }
+                    continue;
                 }
+                necks
+                    .entry(net.clone())
+                    .or_insert_with(|| Placed {
+                        net: net.clone(),
+                        from: *a,
+                        to: *a,
+                        width: *sw,
+                        segments: Vec::new(),
+                        stubs: Vec::new(),
+                        stub_width: *sw,
+                        via_pts: Vec::new(),
+                        spans: Vec::new(),
+                        coupled: true,
+                        fanout: true,
+                    })
+                    .stubs
+                    .push((*a, *b, *l));
             }
             log::info!(
                 "plane fan-out: {} via(s) over {} net(s) before singles",
@@ -1853,6 +1879,7 @@ fn route_pass(
                 by_net.len()
             );
             placed.extend(by_net.into_values());
+            placed.extend(necks.into_values());
         }
     }
 
@@ -2055,17 +2082,17 @@ fn audit_placed(session: &RouteSession, pcb: &Pcb, placed: &[Placed]) {
 
 /// The stitching half of [`audit_placed`]: plane-stitch stubs and vias are
 /// emitted alongside the placed routes and must clear foreign copper too.
-fn audit_stitch(session: &RouteSession, pcb: &Pcb, stitch: &Stitch, width: f64) {
+fn audit_stitch(session: &RouteSession, pcb: &Pcb, stitch: &Stitch) {
     if std::env::var("VCAD_ROUTE_AUDIT").as_deref() != Ok("1") {
         return;
     }
     let copper = copper_layers(pcb);
     let mut bad = 0usize;
-    for (a, b, net, l) in &stitch.stubs {
+    for (a, b, net, l, sw) in &stitch.stubs {
         let g = CopperGeom::Segment {
             a: *a,
             b: *b,
-            half_w: session.width_for(net, width) / 2.0,
+            half_w: *sw / 2.0,
         };
         let pr = session.probe(&g, *l, net, session.clearance_for(net));
         if !pr.legal {
@@ -3513,6 +3540,7 @@ fn try_route_fanout(
         &mut spans,
         false,
         holes,
+        false,
     ) {
         Some(e) => e,
         None => {
@@ -3523,7 +3551,7 @@ fn try_route_fanout(
     if let Some(v) = ea.via {
         via_pts.push(v);
     }
-    for &(a, b) in &ea.stubs {
+    for &(a, b, _) in &ea.stubs {
         stubs.push((a, b, PcbLayer::FCu));
     }
 
@@ -3541,6 +3569,7 @@ fn try_route_fanout(
         &mut spans,
         false,
         holes,
+        false,
     ) {
         Some(e) => e,
         None => {
@@ -3551,7 +3580,7 @@ fn try_route_fanout(
     if let Some(v) = eb.via {
         via_pts.push(v);
     }
-    for &(a, b) in &eb.stubs {
+    for &(a, b, _) in &eb.stubs {
         stubs.push((a, b, PcbLayer::FCu));
     }
 
@@ -3595,8 +3624,8 @@ struct Escape {
     /// Routing terminal on the escape layer (the via center).
     terminal: Vec2,
     /// Dog-bone stub segments (pad → [elbow →] via) on the pad's layer, in
-    /// order; empty when the via sits at the pad.
-    stubs: Vec<(Vec2, Vec2)>,
+    /// order, each with its width; empty when the via sits at the pad.
+    stubs: Vec<(Vec2, Vec2, f64)>,
     /// The newly placed via center (`None` when a coincident same-net via was
     /// reused instead of stacking a drill).
     via: Option<Vec2>,
@@ -3636,6 +3665,7 @@ fn escape_endpoint(
     spans: &mut Vec<SpanId>,
     force_fanout: bool,
     holes: &[Hole],
+    neck: bool,
 ) -> Option<Escape> {
     let hw = w / 2.0;
 
@@ -3748,7 +3778,7 @@ fn escape_endpoint(
                 spans.push(s);
                 return Some(Escape {
                     terminal: vp,
-                    stubs: vec![(pad_pt, vp)],
+                    stubs: vec![(pad_pt, vp, w)],
                     via: None,
                 });
             }
@@ -3758,7 +3788,7 @@ fn escape_endpoint(
                 commit_via(session, net, vp, copper, spans);
                 return Some(Escape {
                     terminal: vp,
-                    stubs: vec![(pad_pt, vp)],
+                    stubs: vec![(pad_pt, vp, w)],
                     via: Some(vp),
                 });
             }
@@ -3808,7 +3838,7 @@ fn escape_endpoint(
                     }
                     return Some(Escape {
                         terminal: vp,
-                        stubs: vec![(pad_pt, elbow), (elbow, vp)],
+                        stubs: vec![(pad_pt, elbow, w), (elbow, vp, w)],
                         via: (!reuse).then_some(vp),
                     });
                 }
@@ -3839,9 +3869,74 @@ fn escape_endpoint(
             }
             return Some(Escape {
                 terminal: vp,
-                stubs: vec![(pad_pt, vp)],
+                stubs: vec![(pad_pt, vp, w)],
                 via: (!reuse).then_some(vp),
             });
+        }
+    }
+
+    // 5) Necked dog-bone: a wide net's stub can't leave a fine-pitch pin
+    //    between its neighbours, but a NECK_W neck can. The neck runs out to
+    //    an elbow clear of the pin row; from there the stub is full width to
+    //    the via (or the via sits on the elbow). The via keeps its class size.
+    if neck && w > NECK_W + 1e-9 {
+        let hn = NECK_W / 2.0;
+        let neck_legal = |session: &RouteSession, a: Vec2, b: Vec2| -> bool {
+            session
+                .probe(
+                    &CopperGeom::Segment { a, b, half_w: hn },
+                    stub_layer,
+                    net,
+                    clearance,
+                )
+                .legal
+        };
+        for &e in &NECK_LEN_MM {
+            for k in 0..ESCAPE_DIRS {
+                let ang = std::f64::consts::TAU * k as f64 / ESCAPE_DIRS as f64;
+                let elbow = Vec2::new(pad_pt.x + e * ang.cos(), pad_pt.y + e * ang.sin());
+                if bounded && !point_in_polygon(elbow, &pcb.outline.vertices) {
+                    continue;
+                }
+                if !neck_legal(session, pad_pt, elbow) {
+                    continue;
+                }
+                // the via on the elbow first, then rings round it
+                let sites = std::iter::once(elbow).chain((0..BENT_RINGS).flat_map(|ring| {
+                    let d = d0 + ring as f64 * step;
+                    (0..ESCAPE_DIRS).map(move |j| {
+                        let a2 = std::f64::consts::TAU * j as f64 / ESCAPE_DIRS as f64;
+                        Vec2::new(elbow.x + d * a2.cos(), elbow.y + d * a2.sin())
+                    })
+                }));
+                for vp in sites {
+                    if bounded && !point_in_polygon(vp, &pcb.outline.vertices) {
+                        continue;
+                    }
+                    let at_elbow = dist(vp, elbow) < 1e-9;
+                    if !at_elbow && !stub_legal(session, elbow, vp) {
+                        continue;
+                    }
+                    let reuse = reused(vp);
+                    if !reuse && !via_legal(session, vp) {
+                        continue;
+                    }
+                    spans.push(commit_stub(session, net, pad_pt, elbow, hn, stub_layer));
+                    let mut stubs = vec![(pad_pt, elbow, NECK_W)];
+                    if !at_elbow {
+                        spans.push(commit_stub(session, net, elbow, vp, hw, stub_layer));
+                        stubs.push((elbow, vp, w));
+                    }
+                    if !reuse {
+                        commit_via(session, net, vp, copper, spans);
+                    }
+                    return Some(Escape {
+                        terminal: vp,
+                        stubs,
+                        via: (!reuse).then_some(vp),
+                    });
+                }
+            }
         }
     }
     None
@@ -3849,6 +3944,11 @@ fn escape_endpoint(
 
 /// Bent dog-bone: elbow distances (mm) from the pad centre to try.
 const BENT_ELBOW_MM: [f64; 3] = [0.5, 0.9, 1.4];
+/// Necked dog-bone: width of the neck out of a fine-pitch pin (mm) — the
+/// narrowest track the DRC accepts at a pin.
+const NECK_W: f64 = 0.15;
+/// Necked dog-bone: neck lengths (mm) from the pad centre to try.
+const NECK_LEN_MM: [f64; 4] = [0.9, 1.2, 1.6, 2.2];
 /// Bent dog-bone: via rings tried around each elbow.
 const BENT_RINGS: usize = 6;
 /// Straight dog-bone fallback: total rings once the bent search fails.
@@ -4453,13 +4553,7 @@ const ISLAND_STITCH_ROUNDS: usize = 3;
 
 /// `pcb` plus everything this pass has realized so far (placed routes and the
 /// plane stitching), as a board DRC can judge.
-fn realized_board(
-    pcb: &Pcb,
-    placed: &[Placed],
-    stitch: &Stitch,
-    session: &RouteSession,
-    width: f64,
-) -> Pcb {
+fn realized_board(pcb: &Pcb, placed: &[Placed], stitch: &Stitch, session: &RouteSession) -> Pcb {
     use vcad_ir::ecad::{Trace, Via};
     let mut b = pcb.clone();
     let via = |pt: Vec2, net: &str, a: PcbLayer, z: PcbLayer| Via {
@@ -4485,9 +4579,8 @@ fn realized_board(
             b.vias.push(via(pt, &p.net, la, lb));
         }
     }
-    for (a, z, net, l) in &stitch.stubs {
-        b.traces
-            .push(tr(*a, *z, session.width_for(net, width), *l, net));
+    for (a, z, net, l, sw) in &stitch.stubs {
+        b.traces.push(tr(*a, *z, *sw, *l, net));
     }
     let copper = copper_layers(pcb);
     let (top, bot) = (
@@ -4504,7 +4597,8 @@ fn realized_board(
 /// Plane stitching output: dog-bone stubs, stitching vias, and net bookkeeping.
 struct Stitch {
     /// Stub segments (pad → via) with their net and pad layer.
-    stubs: Vec<(Vec2, Vec2, String, PcbLayer)>,
+    /// Each stub carries its own width: a necked stub is narrower than its net.
+    stubs: Vec<(Vec2, Vec2, String, PcbLayer, f64)>,
     /// Stitching vias: center, net, and copper span (pad layer to a plane
     /// layer — a microvia when the plane is the adjacent layer).
     vias: Vec<(Vec2, String, PcbLayer, PcbLayer)>,
@@ -4610,10 +4704,10 @@ fn stitch_planes(
                 let mut spans: Vec<SpanId> = Vec::new();
                 if let Some(e) = escape_endpoint(
                     session, pcb, net, pad_pt, pad_layer, w, clearance, span, placed, &extra,
-                    &mut spans, fine_pitch, &holes,
+                    &mut spans, fine_pitch, &holes, true,
                 ) {
-                    for &(a, b) in &e.stubs {
-                        out.stubs.push((a, b, net.clone(), pad_layer));
+                    for &(a, b, sw) in &e.stubs {
+                        out.stubs.push((a, b, net.clone(), pad_layer, sw));
                     }
                     if let Some(v) = e.via {
                         let (sa, sb) = (span[0], span[span.len() - 1]);
@@ -5285,12 +5379,79 @@ mod tests {
             &mut spans,
             false,
             &[],
+            false,
         )
         .expect("a bent dog-bone reaches the bay");
         assert_eq!(e.stubs.len(), 2, "{:?}", e.stubs);
         let v = e.via.expect("a new via");
         // past the north-west block, where the channel opens into the bay
         assert!(v.x - 20.0 > 0.8 + 0.6 - 1e-9, "via {v:?} under the bay");
+    }
+
+    /// The middle pin of a 0.5 mm-pitch row (0.3 x 1.45 mm pads) on a wide
+    /// 0.8 mm net: no full-width stub leaves it between its neighbours, but a
+    /// NECK_W neck does, out past the row to a via at the net's class size.
+    #[test]
+    fn escape_necks_down_out_of_a_fine_pitch_pin_on_a_wide_net() {
+        let pin = |n: &str, x: f64, net: &str| {
+            let mut p = pad(n, x, 0.0, net);
+            p.shape = PadShape::Rect {
+                width: 0.3,
+                height: 1.45,
+            };
+            p
+        };
+        let row = fp(
+            "U1",
+            20.0,
+            15.0,
+            vec![
+                pin("1", -1.0, "W"),
+                pin("2", -0.5, "W"),
+                pin("3", 0.0, "V"),
+                pin("4", 0.5, "W"),
+                pin("5", 1.0, "W"),
+            ],
+        );
+        let mut pcb = board(vec![row]);
+        pcb.nets = ["V", "W"]
+            .iter()
+            .map(|n| Net {
+                id: n.to_string(),
+                name: n.to_string(),
+            })
+            .collect();
+        let copper = [PcbLayer::FCu, PcbLayer::BCu];
+        let pad_pt = Vec2::new(20.0, 15.0);
+        let run = |neck: bool| {
+            let mut session = RouteSession::from_pcb(&pcb);
+            let mut spans = Vec::new();
+            escape_endpoint(
+                &mut session,
+                &pcb,
+                "V",
+                pad_pt,
+                PcbLayer::FCu,
+                0.8,
+                0.2,
+                &copper,
+                &[],
+                &[],
+                &mut spans,
+                true,
+                &[],
+                neck,
+            )
+        };
+        assert!(run(false).is_none(), "a full-width stub must not fit");
+        let e = run(true).expect("a necked dog-bone escapes");
+        let (a, b, sw) = e.stubs[0];
+        assert_eq!(a, pad_pt);
+        assert!((sw - NECK_W).abs() < 1e-12, "first stub is the neck: {sw}");
+        // the neck clears the pin row before the stub widens
+        assert!((b.y - 15.0).abs() > 0.725, "elbow {b:?} past the row");
+        assert!(e.stubs[1..].iter().all(|s| (s.2 - 0.8).abs() < 1e-12));
+        assert!(e.via.is_some());
     }
 
     fn fp(reference: &str, x: f64, y: f64, pads: Vec<Pad>) -> Footprint {
